@@ -39,6 +39,8 @@ STREAM_PRELOAD_BYTES = min(
 
 # /play: segundos máximos por fuente (la lenta aplica a Brightcove y GlobalMEST, que abren un navegador)
 PLAY_SOURCE_TIMEOUT = get_env("PLAY_SOURCE_TIMEOUT", "8", float)
+# Si no queda otra fuente esperando sitio, cortar no ahorra nada: se espera hasta este límite
+PLAY_SOURCE_MAX_TIMEOUT = max(PLAY_SOURCE_TIMEOUT, get_env("PLAY_SOURCE_MAX_TIMEOUT", "15", float))
 PLAY_SLOW_SOURCE_TIMEOUT = get_env("PLAY_SLOW_SOURCE_TIMEOUT", "20", float)
 # Si una fuente no da vídeo en estos segundos se lanza la siguiente sin cancelarla, con un
 # máximo de fuentes abriéndose a la vez

@@ -202,6 +202,39 @@ def test_no_more_than_three_sources_at_once(server, monkeypatch):
     assert (len(most), max(most), opening) == (5, 3, set())
 
 
+@pytest.mark.parametrize("others,found", [(2, True), (3, False)])
+def test_late_source_is_only_cut_if_another_is_waiting(server, monkeypatch, others, found):
+    from handlers import play as play_handler
+
+    real_open = play_handler._open
+
+    async def late(source):
+        if source.kind != "acestream":
+            await asyncio.sleep(30)
+        await asyncio.sleep(1.5)  # Más de PLAY_SOURCE_TIMEOUT
+        return await real_open(source)
+
+    monkeypatch.setattr(play_handler, "_open", late)
+    r = play(server, f"acestream:{ACE_OK}", *(f"http://ch/{i}" for i in range(others)))
+    assert (r.status == 200) is found
+
+
+def test_late_source_that_used_to_work_is_not_cut(server, monkeypatch):
+    from handlers import play as play_handler
+
+    real_open = play_handler._open
+
+    async def late(source):
+        if source.kind != "acestream":
+            await asyncio.sleep(30)
+        await asyncio.sleep(1.5)
+        return await real_open(source)
+
+    monkeypatch.setattr(play_handler, "_open", late)
+    play_handler._history(play_handler.parse_source(f"acestream:{ACE_OK}")).succeeded()
+    assert play(server, f"acestream:{ACE_OK}", *(f"http://ch/{i}" for i in range(4))).status == 200
+
+
 def test_source_that_worked_is_tried_first(server):
     sources = (f"acestream:{ACE_HANG}", f"acestream:{ACE_OK}")
     play(server, *sources).read()

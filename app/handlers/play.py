@@ -17,8 +17,8 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse, Response
 
 from config import (
-    PLAY_FAILURE_TTL, PLAY_MAX_PARALLEL, PLAY_SLOW_SOURCE_TIMEOUT, PLAY_SOURCE_TIMEOUT,
-    PLAY_STAGGER, PLAY_SUCCESS_TTL
+    PLAY_FAILURE_TTL, PLAY_MAX_PARALLEL, PLAY_SLOW_SOURCE_TIMEOUT, PLAY_SOURCE_MAX_TIMEOUT,
+    PLAY_SOURCE_TIMEOUT, PLAY_STAGGER, PLAY_SUCCESS_TTL
 )
 from utils import cancel_on_disconnect, parse_quality
 from utils.blacklist import blacklist
@@ -211,6 +211,10 @@ def _history(source: Source) -> History:
     return history.setdefault(source, History())
 
 
+def _has_worked(source: Source) -> bool:
+    return source in history and history[source].worked
+
+
 def _candidates(sources: List[Source]) -> List[Source]:
     """
     Orden en que probar: la que ha funcionado hace poco, las normales y, al final, las que han
@@ -221,7 +225,7 @@ def _candidates(sources: List[Source]) -> List[Source]:
 
 async def _try(source: Source) -> Optional[Response]:
     """Abre una fuente. Si falla devuelve None."""
-    timeout = PLAY_SLOW_SOURCE_TIMEOUT if source.kind in SLOW_KINDS else PLAY_SOURCE_TIMEOUT
+    timeout = PLAY_SLOW_SOURCE_TIMEOUT if source.kind in SLOW_KINDS else PLAY_SOURCE_MAX_TIMEOUT
     try:
         return await asyncio.wait_for(_open(source), timeout)
     except asyncio.TimeoutError:
@@ -255,10 +259,14 @@ async def _open_first(sources: List[Source]) -> Response:
     Abre las fuentes en orden y devuelve la primera que dé vídeo. La siguiente se lanza cuando
     una falla, o cuando pasan PLAY_STAGGER segundos sin respuesta. Si falla una que ya había
     funcionado se reintenta una vez: en P2P suele ser un peer que se ha ido.
+
+    Con todos los huecos ocupados y otra fuente esperando, la que lleve PLAY_SOURCE_TIMEOUT
+    segundos sin respuesta deja su sitio, salvo que ya haya funcionado antes.
     """
     retried: Set[Source] = set()
     waiting = _candidates(sources)
     opening: Dict[asyncio.Task, Source] = {}
+    give_way: Dict[asyncio.Task, float] = {}  # Instante en que cada una puede perder su sitio
     loop = asyncio.get_running_loop()
     next_launch = loop.time()
     try:
@@ -266,12 +274,31 @@ async def _open_first(sources: List[Source]) -> Response:
             can_launch = bool(waiting) and len(opening) < PLAY_MAX_PARALLEL
             if can_launch and (not opening or loop.time() >= next_launch):
                 source = waiting.pop(0)
-                opening[asyncio.create_task(_try(source))] = source
+                task = asyncio.create_task(_try(source))
+                opening[task] = source
+                if source.kind not in SLOW_KINDS and not _has_worked(source):
+                    give_way[task] = loop.time() + PLAY_SOURCE_TIMEOUT
                 next_launch = loop.time() + PLAY_STAGGER
                 continue
 
-            timeout = max(0, next_launch - loop.time()) if can_launch else None
-            await asyncio.wait(opening, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+            wake_up = None
+            if can_launch:
+                wake_up = next_launch
+            elif waiting:
+                wake_up = min((give_way[t] for t in opening if t in give_way), default=None)
+            timeout = None if wake_up is None else max(0, wake_up - loop.time())
+            done, _ = await asyncio.wait(
+                opening, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not done and waiting and not can_launch:
+                task = min((t for t in opening if t in give_way), key=give_way.get)
+                source = opening.pop(task)
+                logger.warning(f"Fuente fallida: {source} (deja sitio a otra)")
+                _history(source).failed()
+                _abandon(task)
+                await asyncio.wait([task], timeout=1)  # Libera su plaza antes de abrir otra
+                next_launch = loop.time()
+                continue
             # En orden de lanzamiento: si acaban a la vez, gana la preferida
             for task in [t for t in opening if t.done()]:
                 source = opening[task]
@@ -281,7 +308,7 @@ async def _open_first(sources: List[Source]) -> Response:
                     _history(source).succeeded()
                     logger.info(f"Fuente elegida: {source}")
                     return response
-                if _history(source).worked and source not in retried:
+                if _has_worked(source) and source not in retried:
                     logger.info(f"Reintentando una fuente que funcionaba: {source}")
                     retried.add(source)
                     waiting.insert(0, source)

@@ -144,8 +144,9 @@ STREAM_CLIENT_BUFFER_BYTES=16777216  # A client further behind than this is disc
 STREAM_PRELOAD_BYTES=2097152       # Recent data sent to a client joining a running stream
 
 # /play
-PLAY_SOURCE_TIMEOUT=8              # Seconds per source
-PLAY_SLOW_SOURCE_TIMEOUT=20        # Same, for Brightcove and GlobalMEST
+PLAY_SOURCE_TIMEOUT=8              # Seconds per source, if another one is waiting for its place
+PLAY_SOURCE_MAX_TIMEOUT=15         # Seconds per source, if none is waiting
+PLAY_SLOW_SOURCE_TIMEOUT=20        # Seconds for Brightcove and GlobalMEST
 PLAY_STAGGER=2                     # Seconds without video before opening the next source too
 PLAY_MAX_PARALLEL=3                # Sources being opened at once
 PLAY_FAILURE_TTL=120               # Seconds a failed source goes last
@@ -291,7 +292,7 @@ Receives several sources for the same channel and serves the first one that work
 - `src`: source, repeated once per option (required). Accepts `type:value` (`streamlink`, `acestream`, `brightcove`, `globalmest`), the URL of another LocalStreams endpoint, or any other stream URL (served as a redirect)
 - `quality`: quality for the sources that do not set their own (optional)
 
-If a source gives no video within `PLAY_STAGGER` seconds, the next one is opened alongside it, and the first to give video wins. At most `PLAY_MAX_PARALLEL` sources are being opened at once. So a lower source can win if a better one is slow to start.
+If a source gives no video within `PLAY_STAGGER` seconds, the next one is opened alongside it, and the first to give video wins. At most `PLAY_MAX_PARALLEL` sources are being opened at once. When more are waiting, one that gives no video within `PLAY_SOURCE_TIMEOUT` seconds makes way, unless it has worked before; otherwise it has `PLAY_SOURCE_MAX_TIMEOUT` seconds. So a lower source can win if a better one is slow to start.
 
 The source that worked is tried first for `PLAY_SUCCESS_TTL` seconds, and gets a second try if it fails. Sources that fail go last for `PLAY_FAILURE_TTL` seconds, then 5 and 30 times longer if they keep failing. Use the [`play` macro](#available-macros) instead of writing these URLs by hand.
 
