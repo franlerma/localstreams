@@ -136,6 +136,17 @@ ACESTREAM_PROXY_PORT=8080
 # StreamLink
 STREAMLINK_BINARY=streamlink
 STREAMLINK_CHUNKSIZE=131072
+STREAMLINK_MUX_FORMAT=mpegts       # "matroska" supports VP9/AV1, but those channels are not shared
+
+# Shared streams
+STREAM_GRACE_SECONDS=10            # Keep a process alive after its last client leaves
+STREAM_CLIENT_BUFFER_BYTES=16777216  # A client further behind than this is disconnected
+STREAM_PRELOAD_BYTES=2097152       # Recent data sent to a client joining a running stream
+
+# /play
+PLAY_SOURCE_TIMEOUT=10             # Seconds per source
+PLAY_SLOW_SOURCE_TIMEOUT=20        # Same, for AceStream, Brightcove and GlobalMEST
+PLAY_FAILURE_TTL=120               # Seconds a failed source is skipped
 
 # Directories
 APP_M3U_DIR=/data/m3u
@@ -262,7 +273,17 @@ Serve channel icons.
 http://localhost:15123/picon/channel_logo.png
 ```
 
-### 7. Health Check (`/check_health`)
+### 7. First Working Source (`/play`)
+
+Receives several sources for the same channel and serves the first one that works, in order. The choice is made when the channel is opened: if the stream drops later, it does not switch to another source.
+
+**Parameters:**
+- `src`: source, repeated once per option (required). Accepts `type:value` (`streamlink`, `acestream`, `brightcove`, `globalmest`), the URL of another LocalStreams endpoint, or any other stream URL (served as a redirect)
+- `quality`: quality for the sources that do not set their own (optional)
+
+A source that fails is skipped for `PLAY_FAILURE_TTL` seconds, unless every source has failed. Use the [`play` macro](#available-macros) instead of writing these URLs by hand.
+
+### 8. Health Check (`/check_health`)
 
 Verify the status of the AceStream service.
 
@@ -292,6 +313,19 @@ LocalStreams includes pre-defined Jinja2 macros in `app/templates/macros.j2` tha
 - `acestream(id)` - Generate AceStream endpoint URL
 - `brightcove(url)` - Generate Brightcove extractor endpoint URL
 - `globalmest(url)` - Generate GlobalMEST extractor endpoint URL
+- `play(source, source, ...)` - Serve the first source that works, in order
+
+`play` accepts `type:value` strings, the result of other macros, or both. `quality` is optional:
+
+```jinja2
+{{ play(
+    'streamlink:https://www.rtve.es/play/videos/directo/canales-lineales/la-1/',
+    acestream('b897de3e62d7c6bee9ef1107d972f3d1075e03ff'),
+    quality='720p'
+) }}
+```
+
+Macros encode the URLs they receive, so pass them unencoded.
 
 **Template variables available in macros:**
 - `{{scheme}}` - Protocol (http/https)
@@ -383,6 +417,17 @@ The project supports custom StreamLink plugins located in `/resources/plugins/`.
    ```bash
    make shell
    ```
+
+### Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+### Shared Streams
+
+Clients watching the same StreamLink or HLS mux channel at the same quality share a single process (`app/utils/shared_stream.py`). Only MPEG-TS output can be shared; with any other format each client gets its own process.
 
 ### Adding New Handlers
 

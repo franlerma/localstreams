@@ -23,10 +23,12 @@ from config import (
 from utils import setup_logging
 
 # Importar routers
-from handlers import streamlink_router, acestream_router, hls_router, brightcove_router, globalmest_router
+from handlers import streamlink_router, acestream_router, hls_router, brightcove_router, globalmest_router, play_router
 from handlers.acestream import set_http_session as set_acestream_session
 from handlers.brightcove import set_http_session as set_brightcove_session
 from handlers.globalmest import set_http_session as set_globalmest_session
+from handlers.play import set_http_session as set_play_session
+from utils.shared_stream import hub
 
 # Configurar logging
 logger = setup_logging(LOG_LEVEL)
@@ -132,6 +134,9 @@ async def shutdown():
     global http_session
     logger.info("Iniciando apagado controlado...")
 
+    # Terminar los procesos de streaming
+    await hub.close_all()
+
     # Cerrar sesión HTTP
     if http_session and not http_session.closed:
         await http_session.close()
@@ -159,6 +164,7 @@ async def lifespan(app: FastAPI):
     set_acestream_session(http_session)
     set_brightcove_session(http_session)
     set_globalmest_session(http_session)
+    set_play_session(http_session)
     
     logger.info("Aplicación iniciada - conectando a acestream externo")
     
@@ -188,6 +194,7 @@ app.include_router(acestream_router, tags=["acestream"])
 app.include_router(hls_router, tags=["hls"])
 app.include_router(brightcove_router, tags=["brightcove"])
 app.include_router(globalmest_router, tags=["globalmest"])
+app.include_router(play_router, tags=["play"])
 
 # Middleware de seguridad
 @app.middleware("http")

@@ -1,0 +1,117 @@
+import asyncio
+import os
+import socket
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).parent.parent
+sys.path.insert(0, str(ROOT / "app"))
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+ACE_PORT = free_port()
+os.environ.update({
+    "STREAMLINK_BINARY": str(ROOT / "tests" / "fake_streamlink.py"),
+    "ACESTREAM_PROXY_HOST": "127.0.0.1",
+    "ACESTREAM_PROXY_PORT": str(ACE_PORT),
+    "STREAM_GRACE_SECONDS": "0.5",
+    "STREAM_CLIENT_BUFFER_BYTES": "400000",
+    "PLAY_SOURCE_TIMEOUT": "1",
+    "PLAY_SLOW_SOURCE_TIMEOUT": "1",
+})
+
+ACE_OK, ACE_ERROR, ACE_EMPTY, ACE_HANG = "a" * 40, "b" * 40, "c" * 40, "d" * 40
+
+
+async def _fake_upstream():
+    """Hace de acexy y de CDN."""
+    from aiohttp import web
+
+    async def getstream(request):
+        stream_id = request.query["id"]
+        if stream_id == ACE_ERROR:
+            return web.Response(status=500)
+        response = web.StreamResponse()
+        await response.prepare(request)
+        if stream_id == ACE_HANG:
+            await asyncio.sleep(30)
+        if stream_id == ACE_OK:
+            await response.write(b"ace quality=" + request.query.get("quality", "none").encode())
+        return response
+
+    app = web.Application()
+    app.router.add_get("/ace/getstream", getstream)
+    app.router.add_get("/ace/status", lambda r: web.Response())
+    app.router.add_get("/live.m3u8", lambda r: web.Response(text="#EXTM3U"))
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "127.0.0.1", ACE_PORT).start()
+
+
+@pytest.fixture(scope="session")
+def m3u_dir(tmp_path_factory):
+    path = tmp_path_factory.mktemp("m3u")
+    os.environ["APP_M3U_DIR"] = str(path)
+    return path
+
+
+@pytest.fixture(scope="session")
+def cdn():
+    return f"http://127.0.0.1:{ACE_PORT}"
+
+
+@pytest.fixture(scope="session")
+def server(m3u_dir, tmp_path_factory):
+    """La app en un uvicorn real: las desconexiones de clientes no se reproducen con TestClient."""
+    import uvicorn
+
+    os.environ["FAKE_STREAMLINK_LOG"] = str(tmp_path_factory.mktemp("log") / "starts")
+    import localstream
+
+    # En un hilo no se pueden instalar señales, y el apagado real mata el proceso
+    async def no_exit():
+        from utils.shared_stream import hub
+        await hub.close_all()
+
+    localstream.shutdown = no_exit
+    port = free_port()
+    uv = uvicorn.Server(uvicorn.Config(localstream.app, host="127.0.0.1", port=port, log_config=None))
+
+    async def main():
+        asyncio.get_running_loop().add_signal_handler = lambda *a: None
+        await _fake_upstream()
+        await uv.serve()
+
+    thread = threading.Thread(target=lambda: asyncio.run(main()), daemon=True)
+    thread.start()
+    while not uv.started:
+        assert thread.is_alive()
+        time.sleep(0.05)
+    yield f"http://127.0.0.1:{port}"
+    uv.should_exit = True
+    thread.join(15)
+
+
+@pytest.fixture
+def starts(server):
+    """Arranques de streamlink de una URL: lista de (pid, calidad)."""
+    def read(url):
+        log = Path(os.environ["FAKE_STREAMLINK_LOG"])
+        lines = [line.split() for line in log.read_text().splitlines()] if log.exists() else []
+        return [(int(pid), quality) for pid, u, quality in lines if u == url]
+    return read
+
+
+@pytest.fixture(autouse=True)
+def clean_failures(server):
+    from handlers import play
+    play.failures.clear()

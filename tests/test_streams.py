@@ -1,0 +1,225 @@
+import http.client
+import os
+import time
+from urllib.parse import urlencode, urlsplit
+
+import pytest
+
+from conftest import ACE_EMPTY, ACE_ERROR, ACE_HANG, ACE_OK
+
+
+def get(server, path, params=()):
+    conn = http.client.HTTPConnection(urlsplit(server).netloc, timeout=15)
+    conn.request("GET", f"{path}?{urlencode(params)}")
+    response = conn.getresponse()
+    response.conn = conn
+    return response
+
+
+def close(response):
+    response.close()
+    response.conn.close()
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
+def wait_until(condition, timeout=5):
+    deadline = time.time() + timeout
+    while not condition():
+        assert time.time() < deadline, "condición no cumplida a tiempo"
+        time.sleep(0.05)
+
+
+def streamlink(server, url, **extra):
+    return get(server, "/streamlink/video", {"url": url, **extra})
+
+
+# --- Compartir stream ---
+
+def test_two_clients_share_one_process(server, starts):
+    url = "http://ch/shared"
+    a, b = streamlink(server, url), streamlink(server, url)
+    data_a, data_b = a.read(50_000), b.read(50_000)
+    assert len(starts(url)) == 1
+    # Todo cliente empieza en un límite de paquete TS
+    for data in (data_a, data_b):
+        assert all(data[i] == 0x47 for i in range(0, len(data), 188))
+
+    pid = starts(url)[0][0]
+    close(a)
+    time.sleep(1)
+    assert alive(pid), "el proceso debe seguir mientras quede un cliente"
+    assert b.read(10_000)
+    close(b)
+    wait_until(lambda: not alive(pid))
+
+
+def test_returning_within_grace_reuses_process(server, starts):
+    url = "http://ch/grace"
+    a = streamlink(server, url)
+    a.read(1000)
+    close(a)
+    time.sleep(0.2)
+    b = streamlink(server, url)
+    time.sleep(1)
+    assert b.read(1000)
+    assert len(starts(url)) == 1
+    close(b)
+
+
+def test_different_quality_is_another_process(server, starts):
+    url = "http://ch/quality"
+    responses = [streamlink(server, url, quality=q) for q in ("720p", "720", "", "best")]
+    assert [q for _, q in starts(url)] == ["720p,best", "best"]
+    for r in responses:
+        close(r)
+
+
+def test_mp4_is_not_shared(server, starts):
+    url = "http://ch/mp4"
+    a, b = streamlink(server, url), streamlink(server, url)
+    assert a.read(12)[4:8] == b.read(12)[4:8] == b"ftyp"
+    pids = [pid for pid, _ in starts(url)]
+    assert len(pids) == 2
+    close(a)
+    close(b)
+    wait_until(lambda: not any(alive(p) for p in pids))
+
+
+def test_single_slow_client_is_not_dropped(server):
+    r = streamlink(server, "http://ch/flood-one")
+    r.read(1000)
+    time.sleep(1.5)
+    assert len(r.read(20_000_000)) == 20_000_000
+    close(r)
+
+
+def test_slow_client_does_not_block_others(server):
+    url = "http://ch/flood-two"
+    slow = streamlink(server, url)
+    slow.read(1000)
+    time.sleep(0.5)
+    fast = streamlink(server, url)
+    assert len(fast.read(50_000_000)) == 50_000_000
+    # Al lento se le corta la conexión
+    while slow.read(1_000_000):
+        pass
+    close(slow)
+    close(fast)
+
+
+def test_failure_is_reported(server):
+    r = streamlink(server, "http://ch/fail")
+    assert r.status == 500
+    assert b"No playable streams" in r.read()
+
+
+@pytest.mark.parametrize("quality", ["--version", "--versionp", "-o", "720p,--player=x", "best "])
+def test_quality_cannot_inject_arguments(server, starts, quality):
+    url = "http://ch/inject"
+    for path, params in (("/streamlink/video", {"url": url}), ("/play", {"src": f"streamlink:{url}"})):
+        assert get(server, path, {**params, "quality": quality}).status == 400
+    assert starts(url) == []
+
+
+# --- AceStream ---
+
+@pytest.mark.parametrize("quality,sent", [("720p", "720"), ("720", "720"), ("best", "none"), ("", "none")])
+def test_acestream_quality(server, quality, sent):
+    r = get(server, "/acestream/video", {"id": ACE_OK, "quality": quality})
+    assert (r.status, r.read()) == (200, f"ace quality={sent}".encode())
+
+
+@pytest.mark.parametrize("stream_id", [ACE_ERROR, ACE_EMPTY])
+def test_acestream_failure_is_an_error(server, stream_id):
+    assert get(server, "/acestream/video", {"id": stream_id}).status == 504
+
+
+# --- /play ---
+
+def play(server, *sources, **extra):
+    return get(server, "/play", [("src", s) for s in sources] + list(extra.items()))
+
+
+def test_first_working_source_wins(server, starts):
+    r = play(server, "streamlink:http://ch/fail-1", f"acestream:{ACE_ERROR}",
+             f"acestream:{ACE_OK}", "streamlink:http://ch/unused")
+    assert r.read() == b"ace quality=none"
+    assert starts("http://ch/unused") == []
+
+
+def test_order_is_respected(server):
+    r = play(server, "streamlink:http://ch/first", f"acestream:{ACE_OK}")
+    assert r.read(1) == b"\x47"
+    close(r)
+
+
+def test_hung_sources_time_out_and_are_cleaned(server, starts):
+    r = play(server, "streamlink:http://ch/hang", f"acestream:{ACE_HANG}", f"acestream:{ACE_OK}")
+    assert r.read() == b"ace quality=none"
+    wait_until(lambda: not alive(starts("http://ch/hang")[0][0]))
+
+
+def test_recent_failure_is_skipped_but_retried_if_alone(server, starts):
+    bad = "streamlink:http://ch/fail-memory"
+    for _ in range(2):
+        play(server, bad, f"acestream:{ACE_OK}").read()
+    assert len(starts("http://ch/fail-memory")) == 1
+    assert play(server, bad).status == 502
+    assert len(starts("http://ch/fail-memory")) == 2
+
+
+def test_direct_url_redirects_if_it_responds(server, cdn):
+    r = play(server, f"{cdn}/missing.m3u8", f"{cdn}/live.m3u8")
+    assert (r.status, r.getheader("location")) == (307, f"{cdn}/live.m3u8")
+
+
+def test_expired_cached_page_is_resolved_again(server, cdn, monkeypatch):
+    from handlers import brightcove
+
+    async def resolve(url):
+        return f"{cdn}/live.m3u8"
+
+    monkeypatch.setattr(brightcove, "resolve_brightcove_url", resolve)
+    brightcove.save_to_cache("http://page", f"{cdn}/expired.m3u8")
+    assert play(server, "brightcove:http://page").status == 502
+    assert play(server, "brightcove:http://page").status == 307
+
+
+def test_no_valid_source(server):
+    assert play(server, "foo:bar", "ftp://x").status == 400
+
+
+# --- Plantillas ---
+
+def test_macros(server, m3u_dir, starts):
+    (m3u_dir / "t.m3u").write_text(
+        "#EXTM3U\n"
+        "{{ streamlink('http://ch/fail?a=1&b=2') }}\n"
+        "{{ play(streamlink('http://ch/fail?a=1&b=2'), 'acestream:" + ACE_OK + "', quality='720p') }}\n"
+        "{{ play(acestream('" + ACE_OK + "'), quality=quality) }}\n"
+    )
+    lines = get(server, "/m3u/t.m3u").read().decode().splitlines()
+    assert len(lines) == 4
+    netloc = urlsplit(server).netloc
+    expected = [None, b"ace quality=720", b"ace quality=none"]
+    for line, body in zip(lines[1:], expected):
+        assert line.startswith(f"http://{netloc}/")
+        r = get(server, line.removeprefix(server).split("?")[0], _query(line))
+        if body:
+            assert r.read() == body
+        else:
+            assert r.status == 500
+    # La URL llega entera, también a través de play
+    assert [q for _, q in starts("http://ch/fail?a=1&b=2")] == ["best", "720p,best"]
+
+
+def _query(url):
+    from urllib.parse import parse_qsl
+    return parse_qsl(urlsplit(url).query)

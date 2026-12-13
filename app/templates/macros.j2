@@ -1,10 +1,10 @@
 {# Macros #}
 {% macro streamlink(url) -%}
-{{scheme}}://{{hostname}}:{{port}}/streamlink/video?url={{url}}
+{{scheme}}://{{hostname}}:{{port}}/streamlink/video?url={{url|urlencode}}
 {%- endmacro %}
 
 {% macro brightcove(url) -%}
-{{scheme}}://{{hostname}}:{{port}}/brightcove/extract?url={{url}}
+{{scheme}}://{{hostname}}:{{port}}/brightcove/extract?url={{url|urlencode}}
 {%- endmacro %}
 
 {% macro acestream(id) -%}
@@ -12,5 +12,13 @@
 {%- endmacro %}
 
 {% macro globalmest(url) -%}
-{{scheme}}://{{hostname}}:{{port}}/globalmest/extract?url={{url}}
+{{scheme}}://{{hostname}}:{{port}}/globalmest/extract?url={{url|urlencode}}
+{%- endmacro %}
+
+{# Varias fuentes por orden de preferencia: se sirve la primera que funcione.
+   Admite "tipo:valor", el resultado de otra macro o una URL. Opcional: quality='720p' #}
+{% macro play() -%}
+{{scheme}}://{{hostname}}:{{port}}/play?
+{%- for source in varargs %}{{ '' if loop.first else '&' }}src={{source|string|trim|urlencode}}{% endfor %}
+{%- if kwargs.quality %}&quality={{kwargs.quality|urlencode}}{% endif %}
 {%- endmacro %}

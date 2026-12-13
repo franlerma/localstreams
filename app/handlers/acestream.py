@@ -1,13 +1,20 @@
 import asyncio
-import re
 import logging
-from fastapi import APIRouter, Request, HTTPException
+import re
+from typing import Optional
+
+from aiohttp import ClientError, ClientResponse, ClientSession, ClientTimeout
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from aiohttp import ClientSession, ClientTimeout
+
 from config import ACESTREAM_PROXY_HOST, ACESTREAM_PROXY_PORT
+from utils import parse_quality
 
 router = APIRouter()
 logger = logging.getLogger("LocalStreams.acestream")
+
+# Un canal P2P puede tardar en encontrar peers
+FIRST_CHUNK_TIMEOUT = 60.0
 
 # Variable global para la sesión HTTP (será inyectada desde main)
 http_session: ClientSession = None
@@ -16,49 +23,68 @@ def set_http_session(session: ClientSession):
     global http_session
     http_session = session
 
-@router.get("/acestream/video")
-async def ace_stream(request: Request):
-    stream_id = request.query_params.get('id')
 
-    # Validación del ID
-    if not stream_id or len(stream_id) != 40 or not re.match(r"^[a-fA-F0-9]+$", stream_id):
+class ProxyResponse(StreamingResponse):
+    """Cierra la conexión con acestream al acabar, aunque el cliente se vaya antes de empezar."""
+
+    def __init__(self, upstream: ClientResponse, content):
+        super().__init__(content, media_type='video/mp4', headers={"Cache-Control": "no-cache"})
+        self._upstream = upstream
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._upstream.close()
+
+
+async def open_acestream(stream_id: Optional[str], quality: Optional[str] = None) -> ProxyResponse:
+    """
+    Abre el stream y vuelve cuando ya hay datos: con el 200 enviado ya no se podría
+    informar de un fallo.
+    """
+    if not stream_id or not re.fullmatch(r"[a-fA-F0-9]{40}", stream_id):
         raise HTTPException(400, "ID de stream inválido")
 
-    ace_url = f"http://{ACESTREAM_PROXY_HOST}:{ACESTREAM_PROXY_PORT}/ace/getstream?id={stream_id}"
+    params = {"id": stream_id}
+    height = re.match(r"\d+", parse_quality(quality))
+    if height:
+        params["quality"] = height.group()
 
-    if request.query_params.get('quality') and request.query_params.get('quality') != 'best':
-        ace_url += f"&quality={request.query_params.get('quality')[:-1]}"
-
-    logger.info(f"Proxy concurrente para acestream ID: {stream_id}")
-                    
-    async def pure_proxy():
-        """Proxy completamente transparente - copia exacta del comportamiento de acestream"""
-        try:
-            # Conexión directa sin timeouts artificiales
-            async with http_session.get(
-                ace_url,
+    upstream = None
+    try:
+        async with asyncio.timeout(FIRST_CHUNK_TIMEOUT):
+            upstream = await http_session.get(
+                f"http://{ACESTREAM_PROXY_HOST}:{ACESTREAM_PROXY_PORT}/ace/getstream",
+                params=params,
                 timeout=ClientTimeout(total=None, connect=30)
-            ) as response:
-                
-                if response.status != 200:
-                    raise HTTPException(504, f"Acestream devolvió: {response.status}")
-                
-                logger.info(f"Proxy transparente activo para {stream_id}")
-                
-                # Stream directo byte a byte sin modificaciones
-                async for chunk in response.content.iter_any():
-                    if chunk:
-                        yield chunk
-                        
-        except asyncio.CancelledError:
-            logger.info("Stream cancelado por cliente")
-            return
-        except Exception as e:
-            logger.error(f"Error en proxy transparente: {str(e)}")
-            raise HTTPException(504, "Error de conexión con acestream")
-    
-    return StreamingResponse(
-        pure_proxy(),
-        media_type='video/mp4',
-        headers={"Cache-Control": "no-cache", "Connection": "keep-alive"}
-    )
+            )
+            if upstream.status != 200:
+                raise HTTPException(504, f"Acestream devolvió: {upstream.status}")
+            first_chunk = await upstream.content.readany()
+            if not first_chunk:
+                raise HTTPException(504, "Acestream no envió datos")
+    except BaseException as e:
+        if upstream:
+            upstream.close()
+        if isinstance(e, (ClientError, TimeoutError)):
+            logger.error(f"Error conectando con acestream {stream_id}: {e!r}")
+            raise HTTPException(504, "Error de conexión con acestream") from e
+        raise
+
+    logger.info(f"Proxy transparente activo para {stream_id}")
+
+    async def proxy():
+        yield first_chunk
+        try:
+            async for chunk in upstream.content.iter_any():
+                yield chunk
+        except (ClientError, TimeoutError) as e:
+            logger.error(f"Stream {stream_id} cortado: {e!r}")
+
+    return ProxyResponse(upstream, proxy())
+
+
+@router.get("/acestream/video")
+async def ace_stream(request: Request):
+    return await open_acestream(request.query_params.get('id'), request.query_params.get('quality'))

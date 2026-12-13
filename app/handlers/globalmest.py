@@ -255,6 +255,22 @@ async def _resolve_globalmest_url(url: str) -> tuple[str, str]:
     return master_url, jwt or ""
 
 
+async def get_stream_url(url: str, quality: str = "1080") -> str:
+    """URL final del stream, desde la cache si sigue vigente."""
+    quality = quality.replace("p", "")
+    if quality not in QUALITY_BITRATE:
+        raise HTTPException(400, f"Calidad no válida. Use: {', '.join(QUALITY_BITRATE.keys())}")
+
+    master_url = _get_from_cache(url)
+    if not master_url:
+        master_url, jwt = await _resolve_globalmest_url(url)
+        # Cachear el master (la calidad se aplica al servir)
+        if jwt:
+            _save_to_cache(url, master_url, jwt)
+
+    return _apply_quality(master_url, quality)
+
+
 @router.get("/globalmest/extract")
 async def globalmest_extract(
     url: str = Query(..., description="URL de la página con el reproductor GlobalMEST"),
@@ -272,26 +288,6 @@ async def globalmest_extract(
     if not url.startswith(('http://', 'https://')):
         raise HTTPException(400, "URL inválida")
 
-    quality = quality.replace("p", "")
-    if quality not in QUALITY_BITRATE:
-        raise HTTPException(400, f"Calidad no válida. Use: {', '.join(QUALITY_BITRATE.keys())}")
-
-    logger.debug(f"GlobalMEST extract requested - URL: {url}, quality: {quality}p")
-
-    # Cache
-    cached_url = _get_from_cache(url)
-    if cached_url:
-        final_url = _apply_quality(cached_url, quality)
-        logger.info(f"✓ Redirecting (cached) to: {final_url[:120]}...")
-        return RedirectResponse(url=final_url)
-
-    # Resolver
-    master_url, jwt = await _resolve_globalmest_url(url)
-
-    # Cachear el master (la calidad se aplica al servir)
-    if jwt:
-        _save_to_cache(url, master_url, jwt)
-
-    final_url = _apply_quality(master_url, quality)
+    final_url = await get_stream_url(url, quality)
     logger.info(f"✓ Redirecting to: {final_url[:120]}...")
     return RedirectResponse(url=final_url)
