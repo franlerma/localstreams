@@ -51,6 +51,10 @@ PLAY_MAX_PARALLEL = max(1, get_env("PLAY_MAX_PARALLEL", "3", int))
 PLAY_FAILURE_TTL = get_env("PLAY_FAILURE_TTL", "120", float)
 PLAY_SUCCESS_TTL = get_env("PLAY_SUCCESS_TTL", "600", float)
 
+# Si gana una fuente de menos resolución, segundos durante los que se prueba de fondo una mejor
+# para usarla la próxima vez (0 = no probar)
+PLAY_PROBE_SECONDS = get_env("PLAY_PROBE_SECONDS", "10", float)
+
 # collect: segundos que se guarda una lista M3U externa
 COLLECT_CACHE_TTL = get_env("COLLECT_CACHE_TTL", "300", float)
 

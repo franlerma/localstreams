@@ -7,7 +7,9 @@ from urllib.parse import urlencode, urlsplit
 
 import pytest
 
-from conftest import ACE_EMPTY, ACE_ERROR, ACE_HANG, ACE_OK, open_hangs, playlists
+from conftest import (
+    ACE_EMPTY, ACE_ERROR, ACE_HANG, ACE_HD, ACE_HD_STALLED, ACE_OK, open_hangs, playlists
+)
 
 
 def get(server, path, params=()):
@@ -367,6 +369,67 @@ def test_collect_keeps_last_copy_if_the_list_fails(server, cdn, tv):
     assert collected(url)
     playlists.clear()
     assert collected(url) == ["M+ LaLiga 2 1080p **"]
+
+
+# --- Prueba de fondo de una fuente mejor ---
+
+def canal(server, cdn, *entries):
+    playlists["probe.m3u"] = "#EXTM3U\n" + "".join(
+        f"#EXTINF:-1,Canal {name}\n{server}/acestream/video?id={ace}\n" for name, ace in entries)
+    return collect_url(server, cdn, "Canal", playlist="probe.m3u")
+
+
+def state(ace):
+    from handlers import play as play_handler
+    return play_handler.history.get(play_handler.parse_source(f"acestream:{ace}"))
+
+
+def test_better_source_is_used_next_time(server, cdn):
+    url = canal(server, cdn, ("1080p", ACE_HD), ("720p", ACE_OK))
+    assert play(server, url).read() == b"ace quality=none"
+    wait_until(lambda: state(ACE_HD))
+    wait_until(lambda: not open_hangs)
+    r = play(server, url)
+    assert r.read(1) == b"\x47"
+    close(r)
+    wait_until(lambda: not open_hangs)
+
+
+def test_better_source_without_enough_video_is_discarded(server, cdn):
+    url = canal(server, cdn, ("1080p", ACE_HD_STALLED), ("720p", ACE_OK))
+    play(server, url).read()
+    wait_until(lambda: state(ACE_HD_STALLED))
+    wait_until(lambda: not open_hangs)
+    assert state(ACE_HD_STALLED).failures == 1
+    assert play(server, url).read() == b"ace quality=none"
+
+
+def test_better_source_that_was_not_opened_is_probed_too(server, cdn):
+    url = canal(server, cdn, ("1080p", ACE_HD), ("720p", ACE_OK))
+    play(server, f"acestream:{ACE_OK}").read()
+    assert play(server, url).read() == b"ace quality=none"
+    wait_until(lambda: state(ACE_HD))
+    assert state(ACE_HD).worked
+
+
+@pytest.mark.parametrize("names", [("1080p *", "1080p **"), ("", "720p"), ("1080p", "")])
+def test_only_higher_resolutions_are_probed(server, cdn, names):
+    from handlers import play as play_handler
+
+    url = canal(server, cdn, (names[0], ACE_HD), (names[1], ACE_OK))
+    assert play(server, url).read() == b"ace quality=none"
+    assert not play_handler._probing
+    wait_until(lambda: not open_hangs)
+    assert not state(ACE_HD)
+
+
+def test_opening_another_channel_stops_the_probe(server, cdn):
+    url = canal(server, cdn, ("1080p", ACE_HANG), ("720p", ACE_OK))
+    play(server, url).read()
+    assert open_hangs
+    play(server, f"acestream:{ACE_OK}").read()
+    wait_until(lambda: not open_hangs, timeout=1)
+    assert not state(ACE_HANG)
 
 
 # --- Lista negra ---

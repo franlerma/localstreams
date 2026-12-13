@@ -3,12 +3,13 @@
 /collect: busca un canal en una lista M3U externa; sus resultados sirven de fuentes a /play.
 
 La elección se hace al abrir: si el stream se corta después, no se cambia de fuente. Para no
-esperar a las fuentes muertas, si una tarda se va abriendo la siguiente a la vez.
+esperar a las fuentes muertas, si una tarda se va abriendo la siguiente a la vez. Si por eso
+gana una de menos resolución, las mejores se prueban de fondo para usarlas la próxima vez.
 """
 import asyncio
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Set
 from urllib.parse import parse_qs, parse_qsl, urlsplit
 
@@ -17,11 +18,12 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse, Response
 
 from config import (
-    PLAY_FAILURE_TTL, PLAY_MAX_PARALLEL, PLAY_SLOW_SOURCE_TIMEOUT, PLAY_SOURCE_MAX_TIMEOUT,
-    PLAY_SOURCE_TIMEOUT, PLAY_STAGGER, PLAY_SUCCESS_TTL
+    PLAY_FAILURE_TTL, PLAY_MAX_PARALLEL, PLAY_PROBE_SECONDS, PLAY_SLOW_SOURCE_TIMEOUT,
+    PLAY_SOURCE_MAX_TIMEOUT, PLAY_SOURCE_TIMEOUT, PLAY_STAGGER, PLAY_SUCCESS_TTL
 )
 from utils import cancel_on_disconnect, parse_quality
 from utils.blacklist import blacklist
+from utils.mpegts import VideoClock
 from utils.playlist import find_channel
 
 from . import brightcove, globalmest
@@ -104,12 +106,13 @@ def set_http_session(session: ClientSession):
 class Source:
     kind: str
     params: tuple
+    resolution: int = field(default=0, compare=False)  # 0 si no se sabe
 
     def __str__(self):
         return f"{self.kind}:{dict(self.params)}"
 
 
-def parse_source(raw: str, quality: Optional[str] = None) -> Optional[Source]:
+def parse_source(raw: str, quality: Optional[str] = None, resolution: int = 0) -> Optional[Source]:
     """
     Formas admitidas:
     - "tipo:valor", p. ej. "acestream:<id>"
@@ -128,7 +131,7 @@ def parse_source(raw: str, quality: Optional[str] = None) -> Optional[Source]:
         return None
     if quality:
         params.setdefault("quality", quality)
-    return Source(kind, tuple(sorted(params.items())))
+    return Source(kind, tuple(sorted(params.items())), resolution)
 
 
 async def _responds(url: str) -> bool:
@@ -185,13 +188,14 @@ async def _expand(src: List[str], quality: Optional[str]) -> List[Source]:
     sources: Dict[Source, None] = {}
     recognized = False
     for raw in src:
-        raws = [raw]
+        raws = [(raw, 0)]
         if raw.startswith(("http://", "https://")) and urlsplit(raw).path == COLLECT_PATH:
             recognized = True
             params = parse_qs(urlsplit(raw).query)
-            raws = [c.url for c in await _collect(params.get("url", [""])[0], params.get("name", []))]
-        for item in raws:
-            source = parse_source(item, quality)
+            channels = await _collect(params.get("url", [""])[0], params.get("name", []))
+            raws = [(c.url, c.resolution) for c in channels]
+        for item, resolution in raws:
+            source = parse_source(item, quality, resolution)
             if not source:
                 logger.warning(f"Fuente no reconocida, se ignora: {item[:100]}")
                 continue
@@ -220,7 +224,11 @@ def _candidates(sources: List[Source]) -> List[Source]:
     Orden en que probar: la que ha funcionado hace poco, las normales y, al final, las que han
     fallado hace poco. Dentro de cada grupo se respeta el orden recibido.
     """
-    return sorted(sources, key=lambda s: history[s].priority() if s in history else 1)
+    return sorted(sources, key=_priority)
+
+
+def _priority(source: Source) -> int:
+    return history[source].priority() if source in history else 1
 
 
 async def _try(source: Source) -> Optional[Response]:
@@ -254,6 +262,80 @@ def _abandon(task: asyncio.Task):
     task.cancel()
 
 
+# Prueba de fondo en curso. Solo hay una, para no acaparar las plazas de AceStream
+_probing: Optional[asyncio.Task] = None
+
+
+def _stop_probing():
+    global _probing
+    if _probing:
+        _probing.cancel()
+        _probing = None
+
+
+def _probe_better(winner: Source, opening: Dict[asyncio.Task, Source], waiting: List[Source]):
+    """
+    Sigue probando las fuentes de más resolución que la elegida, para usarlas la próxima vez.
+    Saca de `opening` las que se queda.
+    """
+    global _probing
+
+    def is_better(source: Source) -> bool:
+        return source.kind == "acestream" and 0 < winner.resolution < source.resolution
+
+    if PLAY_PROBE_SECONDS <= 0:
+        return
+    better = {task: source for task, source in opening.items() if is_better(source)}
+    for task in better:
+        del opening[task]
+    # Las que han fallado hace poco no merecen otra prueba todavía
+    untried = [s for s in waiting if is_better(s) and _priority(s) < 2]
+    for source in untried[:max(0, PLAY_MAX_PARALLEL - 1 - len(better))]:
+        better[asyncio.create_task(_try(source))] = source
+    if better:
+        _probing = asyncio.create_task(_probe(better))
+
+
+async def _probe(better: Dict[asyncio.Task, Source]):
+    """Deja como preferida la primera que dé vídeo a buen ritmo."""
+    async def check(task: asyncio.Task, source: Source) -> bool:
+        response = await task
+        seconds = await _video_seconds(response) if response else 0
+        good = seconds >= PLAY_PROBE_SECONDS
+        if good:
+            _history(source).succeeded()
+        else:
+            _history(source).failed()
+        logger.info(
+            f"Prueba de fondo: {source} ({source.resolution}p) da {seconds:.1f} s de vídeo en "
+            f"{PLAY_PROBE_SECONDS:g} s, {'será la preferida' if good else 'se descarta'}"
+        )
+        return good
+
+    checks = [asyncio.create_task(check(*item)) for item in better.items()]
+    try:
+        for result in asyncio.as_completed(checks):
+            if await result:
+                break
+    finally:
+        for check_task in checks:
+            check_task.cancel()
+        for task in better:
+            _abandon(task)
+
+
+async def _video_seconds(response: Response) -> float:
+    """Segundos de vídeo recibidos en PLAY_PROBE_SECONDS. Una fuente sana da más, por el buffer."""
+    clock = VideoClock()
+    try:
+        async with asyncio.timeout(PLAY_PROBE_SECONDS):
+            async for chunk in response.body_iterator:
+                clock.feed(chunk)
+        return 0  # Se ha cortado
+    except TimeoutError:
+        return clock.seconds
+
+
 async def _open_first(sources: List[Source]) -> Response:
     """
     Abre las fuentes en orden y devuelve la primera que dé vídeo. La siguiente se lanza cuando
@@ -263,6 +345,7 @@ async def _open_first(sources: List[Source]) -> Response:
     Con todos los huecos ocupados y otra fuente esperando, la que lleve PLAY_SOURCE_TIMEOUT
     segundos sin respuesta deja su sitio, salvo que ya haya funcionado antes.
     """
+    _stop_probing()  # Lo que se va a ver tiene prioridad
     retried: Set[Source] = set()
     waiting = _candidates(sources)
     opening: Dict[asyncio.Task, Source] = {}
@@ -279,6 +362,9 @@ async def _open_first(sources: List[Source]) -> Response:
                 if source.kind not in SLOW_KINDS and not _has_worked(source):
                     give_way[task] = loop.time() + PLAY_SOURCE_TIMEOUT
                 next_launch = loop.time() + PLAY_STAGGER
+                # Que una peor no se adelante a una buena conocida por arrancar algo antes
+                if _priority(source) == 0 and waiting and 0 < waiting[0].resolution < source.resolution:
+                    next_launch += PLAY_STAGGER
                 continue
 
             wake_up = None
@@ -307,6 +393,7 @@ async def _open_first(sources: List[Source]) -> Response:
                 if response is not None:
                     _history(source).succeeded()
                     logger.info(f"Fuente elegida: {source}")
+                    _probe_better(source, opening, waiting)
                     return response
                 if _has_worked(source) and source not in retried:
                     logger.info(f"Reintentando una fuente que funcionaba: {source}")

@@ -151,6 +151,7 @@ PLAY_STAGGER=2                     # Seconds without video before opening the ne
 PLAY_MAX_PARALLEL=3                # Sources being opened at once
 PLAY_FAILURE_TTL=120               # Seconds a failed source goes last
 PLAY_SUCCESS_TTL=600               # Seconds a source that worked is tried first
+PLAY_PROBE_SECONDS=10              # Seconds a better source is tested in the background (0 = never)
 
 # collect
 COLLECT_CACHE_TTL=300              # Seconds an external playlist is kept
@@ -294,7 +295,11 @@ Receives several sources for the same channel and serves the first one that work
 
 If a source gives no video within `PLAY_STAGGER` seconds, the next one is opened alongside it, and the first to give video wins. At most `PLAY_MAX_PARALLEL` sources are being opened at once. When more are waiting, one that gives no video within `PLAY_SOURCE_TIMEOUT` seconds makes way, unless it has worked before; otherwise it has `PLAY_SOURCE_MAX_TIMEOUT` seconds. So a lower source can win if a better one is slow to start.
 
-The source that worked is tried first for `PLAY_SUCCESS_TTL` seconds, and gets a second try if it fails. Sources that fail go last for `PLAY_FAILURE_TTL` seconds, then 5 and 30 times longer if they keep failing. Use the [`play` macro](#available-macros) instead of writing these URLs by hand.
+The source that worked is tried first for `PLAY_SUCCESS_TTL` seconds, and gets a second try if it fails. Sources that fail go last for `PLAY_FAILURE_TTL` seconds, then 5 and 30 times longer if they keep failing.
+
+When a lower resolution source found by `collect` wins, up to two better AceStream sources keep being tested in the background, without touching what is being watched. One that gives at least `PLAY_PROBE_SECONDS` seconds of video in that time is used the next time the channel is opened. Opening another channel stops the test.
+
+Use the [`play` macro](#available-macros) instead of writing these URLs by hand.
 
 **Blacklist:** `play` never uses the AceStream IDs listed in `play_blacklist.txt`, in the M3U directory. One ID per line; anything after `#` is a comment:
 

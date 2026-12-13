@@ -32,17 +32,30 @@ os.environ.update({
     "PLAY_SOURCE_MAX_TIMEOUT": "2.5",
     "PLAY_SLOW_SOURCE_TIMEOUT": "1",
     "PLAY_STAGGER": "0.3",
+    "PLAY_PROBE_SECONDS": "0.5",
     "COLLECT_CACHE_TTL": "0",
     "BLACKLIST_REFRESH_SECONDS": "0",
 })
 
 ACE_OK, ACE_ERROR, ACE_EMPTY, ACE_HANG = "a" * 40, "b" * 40, "c" * 40, "d" * 40
+# Tardan 0,4 s en arrancar; la segunda da muy poco vídeo y se queda parada
+ACE_HD, ACE_HD_STALLED = "e" * 40, "f" * 40
 
-# Conexiones de ACE_HANG que siguen abiertas
+# Conexiones de ACE_HANG, ACE_HD y ACE_HD_STALLED que siguen abiertas
 open_hangs = set()
 
 # Listas M3U que sirve el CDN falso: {nombre: texto}
 playlists = {}
+
+
+def ts_video(seconds: float, start: float = 1000) -> bytes:
+    """MPEG-TS que solo lleva el reloj, cada 0,1 s."""
+    packets = []
+    for i in range(round(seconds * 10) + 1):
+        pcr = round((start + i / 10) * 90_000) << 7
+        header = bytes([0x47, 0x01, 0x00, 0x20, 183, 0x10]) + pcr.to_bytes(5, "big") + b"\0"
+        packets.append(header.ljust(188, b"\xff"))
+    return b"".join(packets)
 
 
 async def _fake_upstream():
@@ -55,11 +68,18 @@ async def _fake_upstream():
             return web.Response(status=500)
         response = web.StreamResponse()
         await response.prepare(request)
-        if stream_id == ACE_HANG:
+        if stream_id in (ACE_HANG, ACE_HD, ACE_HD_STALLED):
             open_hangs.add(id(request))
-            while request.transport and not request.transport.is_closing():
-                await asyncio.sleep(0.05)
-            open_hangs.discard(id(request))
+            try:
+                if stream_id != ACE_HANG:
+                    await asyncio.sleep(0.4)
+                    await response.write(ts_video(20 if stream_id == ACE_HD else 0.2))
+                while request.transport and not request.transport.is_closing():
+                    await asyncio.sleep(0.05)
+            except ConnectionError:
+                pass  # El cliente se ha ido antes de escribir
+            finally:
+                open_hangs.discard(id(request))
         if stream_id == ACE_OK:
             await response.write(b"ace quality=" + request.query.get("quality", "none").encode())
         return response
@@ -136,3 +156,4 @@ def clean_state(server):
     from handlers import play
     (Path(M3U_DIR.name) / "play_blacklist.txt").unlink(missing_ok=True)
     play.history.clear()
+    play._probing = None
