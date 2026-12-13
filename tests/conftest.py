@@ -32,6 +32,7 @@ os.environ.update({
     "PLAY_SLOW_SOURCE_TIMEOUT": "1",
     "PLAY_STAGGER": "0.5",
     "COLLECT_CACHE_TTL": "0",
+    "BLACKLIST_REFRESH_SECONDS": "0",
 })
 
 ACE_OK, ACE_ERROR, ACE_EMPTY, ACE_HANG = "a" * 40, "b" * 40, "c" * 40, "d" * 40
@@ -130,7 +131,8 @@ def starts(server):
 
 
 @pytest.fixture(autouse=True)
-def clean_failures(server):
+def clean_state(server):
     from handlers import play
+    (Path(M3U_DIR.name) / "play_blacklist.txt").unlink(missing_ok=True)
     play.failures.clear()
     play.successes.clear()

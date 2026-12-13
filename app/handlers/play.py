@@ -21,6 +21,7 @@ from config import (
     PLAY_STAGGER, PLAY_SUCCESS_TTL
 )
 from utils import cancel_on_disconnect, parse_quality
+from utils.blacklist import blacklist
 from utils.playlist import find_channel
 
 from . import brightcove, globalmest
@@ -158,11 +159,14 @@ async def _expand(src: List[str], quality: Optional[str]) -> List[Source]:
             raws = [c.url for c in await _collect(params.get("url", [""])[0], params.get("name", []))]
         for item in raws:
             source = parse_source(item, quality)
-            if source:
-                recognized = True
-                sources[source] = None
-            else:
+            if not source:
                 logger.warning(f"Fuente no reconocida, se ignora: {item[:100]}")
+                continue
+            recognized = True
+            if blacklist.blocks(value for _, value in source.params):
+                logger.info(f"Fuente en la lista negra, se ignora: {source}")
+            else:
+                sources[source] = None
     if not recognized:
         raise HTTPException(400, "Ninguna fuente válida")
     return list(sources)
@@ -278,8 +282,12 @@ async def collect(
     url: str = Query(..., description="URL de la lista M3U"),
     name: List[str] = Query(..., description="Nombre del canal; se puede repetir con alternativas"),
 ):
-    """Fuentes que usaría /play, en orden. Sirve para comprobar qué encuentra un nombre."""
+    """
+    Fuentes del canal, en el orden en que las usaría /play. Sirve para comprobar qué encuentra
+    un nombre; las bloqueadas están en la lista negra y /play no las usa.
+    """
     return [
-        {"name": c.name, "resolution": c.resolution or None, "url": c.url}
+        {"name": c.name, "resolution": c.resolution or None, "url": c.url,
+         "blocked": blacklist.blocks([c.url])}
         for c in await _collect(url, name)
     ]

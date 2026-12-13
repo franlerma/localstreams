@@ -154,6 +154,10 @@ PLAY_SUCCESS_TTL=600               # Seconds a source that worked is tried first
 # collect
 COLLECT_CACHE_TTL=300              # Seconds an external playlist is kept
 
+# Blacklist
+BLACKLIST_FILE=/data/m3u/play_blacklist.txt
+BLACKLIST_REFRESH_SECONDS=30       # How often to check whether the file has changed
+
 # Directories
 APP_M3U_DIR=/data/m3u
 APP_LOG_LEVEL=INFO
@@ -291,9 +295,17 @@ If a source gives no video within `PLAY_STAGGER` seconds, the next one is opened
 
 The source that worked is tried first for `PLAY_SUCCESS_TTL` seconds. One that fails is skipped for `PLAY_FAILURE_TTL` seconds, unless every source has failed. Use the [`play` macro](#available-macros) instead of writing these URLs by hand.
 
+**Blacklist:** `play` never uses the AceStream IDs listed in `play_blacklist.txt`, in the M3U directory. One ID per line; anything after `#` is a comment:
+
+```
+cd101f9de15832fe55317a092fc3d1644e4ff291   # never starts
+```
+
+It applies to IDs written in `play` and to those found by `collect`, not to `/acestream/video`. The list is kept in memory, and changes to the file apply within `BLACKLIST_REFRESH_SECONDS`, without a restart.
+
 ### 8. Find a Channel in an External Playlist (`/collect`)
 
-Finds a channel by name in an M3U playlist. Meant to be used inside `play` through the [`collect` macro](#available-macros); opened directly, it returns the matches as JSON, which helps to check what a name finds.
+Finds a channel by name in an M3U playlist. Meant to be used inside `play` through the [`collect` macro](#available-macros); opened directly, it returns the matches as JSON, which helps to check what a name finds and which IDs are blacklisted.
 
 **Parameters:**
 - `url`: URL of the M3U playlist (required)

@@ -291,6 +291,41 @@ def test_collect_keeps_last_copy_if_the_list_fails(server, cdn, tv):
     assert collected(url) == ["M+ LaLiga 2 1080p **"]
 
 
+# --- Lista negra ---
+
+@pytest.mark.parametrize("source", [
+    f"acestream:{ACE_OK}",
+    f"acestream:{ACE_OK.upper()}",
+    f"http://otro:15123/acestream/video?id={ACE_OK}",
+    f"http://otro:6878/ace/getstream?id={ACE_OK}",
+])
+def test_play_never_uses_blacklisted_ids(server, m3u_dir, source):
+    (m3u_dir / "play_blacklist.txt").write_text(f"{ACE_OK}  # no arranca\n")
+    assert play(server, source).status == 502
+    r = play(server, source, "streamlink:http://ch/not-blacklisted")
+    assert r.read(1) == b"\x47"
+    close(r)
+
+
+def test_blacklist_only_affects_play(server, m3u_dir):
+    (m3u_dir / "play_blacklist.txt").write_text(ACE_OK)
+    assert get(server, "/acestream/video", {"id": ACE_OK}).status == 200
+
+
+def test_blacklist_changes_apply_without_restart(server, m3u_dir):
+    path = m3u_dir / "play_blacklist.txt"
+    for content, status in ((ACE_OK, 502), (f"# {ACE_OK}", 200), (ACE_OK, 502), (None, 200)):
+        path.write_text(content) if content else path.unlink()
+        assert play(server, f"acestream:{ACE_OK}").status == status
+
+
+def test_collect_marks_blacklisted(server, cdn, tv, m3u_dir):
+    (m3u_dir / "play_blacklist.txt").write_text(ACE_OK)
+    url = collect_url(server, cdn, "M+ LaLiga")
+    channels = json.loads(get(server, "/collect", _query(url)).read())
+    assert [c["name"] for c in channels if c["blocked"]] == ["M+ LaLiga 720p **"]
+
+
 # --- Cliente que se va mientras espera ---
 
 def request_and_leave(server, path, params, when):

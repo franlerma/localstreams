@@ -50,3 +50,7 @@ PLAY_SUCCESS_TTL = get_env("PLAY_SUCCESS_TTL", "600", float)
 
 # collect: segundos que se guarda una lista M3U externa
 COLLECT_CACHE_TTL = get_env("COLLECT_CACHE_TTL", "300", float)
+
+# IDs de AceStream que /play no usa nunca, y cada cuántos segundos se mira si el archivo ha cambiado
+BLACKLIST_FILE = get_env("BLACKLIST_FILE", os.path.join(M3U_DIR, "play_blacklist.txt"), str)
+BLACKLIST_REFRESH_SECONDS = get_env("BLACKLIST_REFRESH_SECONDS", "30", float)
