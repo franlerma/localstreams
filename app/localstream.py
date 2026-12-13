@@ -1,6 +1,7 @@
 import asyncio
 import os
 import signal
+import traceback
 from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import Optional
@@ -8,7 +9,7 @@ from typing import Optional
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse, FileResponse, Response
 from fastapi.templating import Jinja2Templates
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import Environment, FileSystemLoader, TemplateNotFound, TemplateSyntaxError
 import aiohttp
 from aiohttp import ClientSession, ClientTimeout
 from pathlib import Path
@@ -66,9 +67,10 @@ def setup_jinja_with_macros(m3u_dir):
                         except Exception as e:
                             logger.warning(f"Error leyendo macros de {macro_file.name}: {e}")
                 
-                # Inyectar el import automáticamente
+                # Inyectar el import automáticamente, sin salto de línea para que los errores
+                # indiquen la línea real del archivo
                 if imports:
-                    import_line = "{% from 'macros.j2' import " + ", ".join(imports) + " with context %}\n"
+                    import_line = "{% from 'macros.j2' import " + ", ".join(imports) + " with context %}"
                     source = import_line + source
                     logger.debug(f"Auto-importadas macros: {', '.join(imports)}")
             
@@ -218,6 +220,18 @@ async def security_headers_middleware(request: Request, call_next):
 
     return response
 
+def describe_template_error(error: Exception, template: str) -> str:
+    """Mensaje con el archivo y la línea de la plantilla en que ha fallado."""
+    line = None
+    if isinstance(error, TemplateSyntaxError):
+        template, line = error.name or template, error.lineno
+    else:
+        for frame in traceback.extract_tb(error.__traceback__):
+            if Path(frame.filename).name == template:
+                line = frame.lineno
+    where = f"{template}, línea {line}" if line else template
+    return f"Error en la plantilla {where}: {error}"
+
 # Endpoints básicos
 @app.get("/m3u/{m3u_file}.m3u")
 async def generate_m3u(request: Request, m3u_file: str):
@@ -254,8 +268,12 @@ async def generate_m3u(request: Request, m3u_file: str):
         return Response(content=filtered_content, media_type='text/plain')
 
     except Exception as e:
-        logger.error(f"Error generando M3U: {str(e)}")
-        raise HTTPException(404, "Archivo M3U no encontrado")
+        if isinstance(e, TemplateNotFound) and e.name == f"{m3u_file}.m3u":
+            logger.error(f"Archivo M3U no encontrado: {e.name}")
+            raise HTTPException(404, "Archivo M3U no encontrado")
+        detail = describe_template_error(e, f"{m3u_file}.m3u")
+        logger.error(detail)
+        raise HTTPException(500, detail)
 
 @app.get("/check_health")
 async def health():

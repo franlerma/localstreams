@@ -349,6 +349,22 @@ def test_macros(server, m3u_dir, starts):
     assert [q for _, q in starts("http://ch/fail?a=1&b=2")] == ["best", "720p,best"]
 
 
+@pytest.mark.parametrize("bad,message", [
+    ("{{ play(collect('http://x', DAZN LaLiga 2')) }}", "expected token ',', got 'LaLiga'"),
+    ("{{ no_existe('x') }}", "'no_existe' is undefined"),
+])
+def test_template_error_says_where(server, m3u_dir, bad, message):
+    (m3u_dir / "bad.m3u").write_text(f"#EXTM3U\n#EXTINF:-1,Canal\n{bad}\n")
+    r = get(server, "/m3u/bad.m3u")
+    detail = json.loads(r.read())["detail"]
+    assert r.status == 500
+    assert "bad.m3u, línea 3:" in detail and message in detail
+
+
+def test_missing_playlist(server):
+    assert get(server, "/m3u/missing.m3u").status == 404
+
+
 def test_collect_macro_inside_play(server, cdn, m3u_dir, tv):
     (m3u_dir / "c.m3u").write_text("{{ play(collect('" + cdn + "/lists/tv.m3u', 'M+ LaLiga')) }}\n")
     line = get(server, "/m3u/c.m3u").read().decode().strip()
