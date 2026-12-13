@@ -145,8 +145,14 @@ STREAM_PRELOAD_BYTES=2097152       # Recent data sent to a client joining a runn
 
 # /play
 PLAY_SOURCE_TIMEOUT=10             # Seconds per source
-PLAY_SLOW_SOURCE_TIMEOUT=20        # Same, for AceStream, Brightcove and GlobalMEST
+PLAY_SLOW_SOURCE_TIMEOUT=20        # Same, for Brightcove and GlobalMEST
+PLAY_STAGGER=4                     # Seconds without video before opening the next source too
+PLAY_MAX_PARALLEL=2                # Sources being opened at once
 PLAY_FAILURE_TTL=120               # Seconds a failed source is skipped
+PLAY_SUCCESS_TTL=600               # Seconds a source that worked is tried first
+
+# collect
+COLLECT_CACHE_TTL=300              # Seconds an external playlist is kept
 
 # Directories
 APP_M3U_DIR=/data/m3u
@@ -281,9 +287,23 @@ Receives several sources for the same channel and serves the first one that work
 - `src`: source, repeated once per option (required). Accepts `type:value` (`streamlink`, `acestream`, `brightcove`, `globalmest`), the URL of another LocalStreams endpoint, or any other stream URL (served as a redirect)
 - `quality`: quality for the sources that do not set their own (optional)
 
-A source that fails is skipped for `PLAY_FAILURE_TTL` seconds, unless every source has failed. Use the [`play` macro](#available-macros) instead of writing these URLs by hand.
+If a source gives no video within `PLAY_STAGGER` seconds, the next one is opened alongside it, and the first to give video wins. At most `PLAY_MAX_PARALLEL` sources are being opened at once. So a lower source can win if a better one is slow to start.
 
-### 8. Health Check (`/check_health`)
+The source that worked is tried first for `PLAY_SUCCESS_TTL` seconds. One that fails is skipped for `PLAY_FAILURE_TTL` seconds, unless every source has failed. Use the [`play` macro](#available-macros) instead of writing these URLs by hand.
+
+### 8. Find a Channel in an External Playlist (`/collect`)
+
+Finds a channel by name in an M3U playlist. Meant to be used inside `play` through the [`collect` macro](#available-macros); opened directly, it returns the matches as JSON, which helps to check what a name finds.
+
+**Parameters:**
+- `url`: URL of the M3U playlist (required)
+- `name`: channel name, repeated for alternative names (required)
+
+Names must match exactly once quality marks (`1080p`, `FHD`, `4K`...), symbols, case, accents and spaces are ignored. `M+ LaLiga` finds `M+ LALIGA 1080p **` but not `M+ LaLiga 2` or `DAZN LaLiga`. Results are sorted by the resolution in their name, best first.
+
+The playlist is read when the channel is opened and kept for `COLLECT_CACHE_TTL` seconds. If it stops responding, the last copy is used.
+
+### 9. Health Check (`/check_health`)
 
 Verify the status of the AceStream service.
 
@@ -314,6 +334,7 @@ LocalStreams includes pre-defined Jinja2 macros in `app/templates/macros.j2` tha
 - `brightcove(url)` - Generate Brightcove extractor endpoint URL
 - `globalmest(url)` - Generate GlobalMEST extractor endpoint URL
 - `play(source, source, ...)` - Serve the first source that works, in order
+- `collect(playlist_url, name, ...)` - Sources of a channel in an external M3U playlist, for use inside `play`
 
 `play` accepts `type:value` strings, the result of other macros, or both. `quality` is optional:
 
@@ -322,6 +343,15 @@ LocalStreams includes pre-defined Jinja2 macros in `app/templates/macros.j2` tha
     'streamlink:https://www.rtve.es/play/videos/directo/canales-lineales/la-1/',
     acestream('b897de3e62d7c6bee9ef1107d972f3d1075e03ff'),
     quality='720p'
+) }}
+```
+
+`collect` can be combined with other sources, and accepts alternative names for the same channel:
+
+```jinja2
+{{ play(
+    collect('http://192.168.1.10:16123/list.m3u', 'M+ LaLiga', 'Movistar LaLiga'),
+    'acestream:b897de3e62d7c6bee9ef1107d972f3d1075e03ff'
 ) }}
 ```
 

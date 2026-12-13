@@ -15,6 +15,12 @@
 {{scheme}}://{{hostname}}:{{port}}/globalmest/extract?url={{url|urlencode}}
 {%- endmacro %}
 
+{# Busca un canal en una lista M3U externa, para usarlo dentro de play. Admite varios nombres #}
+{% macro collect(url) -%}
+{{scheme}}://{{hostname}}:{{port}}/collect?url={{url|urlencode}}
+{%- for name in varargs %}&name={{name|urlencode}}{% endfor %}
+{%- endmacro %}
+
 {# Varias fuentes por orden de preferencia: se sirve la primera que funcione.
    Admite "tipo:valor", el resultado de otra macro o una URL. Opcional: quality='720p' #}
 {% macro play() -%}

@@ -1,11 +1,13 @@
+import asyncio
 import http.client
+import json
 import os
 import time
 from urllib.parse import urlencode, urlsplit
 
 import pytest
 
-from conftest import ACE_EMPTY, ACE_ERROR, ACE_HANG, ACE_OK, open_hangs
+from conftest import ACE_EMPTY, ACE_ERROR, ACE_HANG, ACE_OK, open_hangs, playlists
 
 
 def get(server, path, params=()):
@@ -166,6 +168,48 @@ def test_hung_sources_time_out_and_are_cleaned(server, starts):
     wait_until(lambda: not alive(starts("http://ch/hang")[0][0]))
 
 
+def test_slow_source_does_not_delay_the_next_one(server):
+    start = time.time()
+    r = play(server, f"acestream:{ACE_HANG}", f"acestream:{ACE_OK}")
+    assert r.read() == b"ace quality=none"
+    # Escalonado: sin esperar a que la primera agote su segundo, y cerrándola al ganar la otra
+    assert 0.5 <= time.time() - start < 0.9
+    wait_until(lambda: not open_hangs)
+
+
+def test_losing_source_is_not_a_failure(server):
+    from handlers import play as play_handler
+
+    play(server, f"acestream:{ACE_HANG}", f"acestream:{ACE_OK}").read()
+    assert not play_handler.failures
+
+
+def test_no_more_than_two_sources_at_once(server, monkeypatch):
+    from handlers import play as play_handler
+
+    opening, most = set(), []
+
+    async def hang(source):
+        opening.add(source)
+        most.append(len(opening))
+        try:
+            await asyncio.sleep(30)
+        finally:
+            opening.discard(source)
+
+    monkeypatch.setattr(play_handler, "_open", hang)
+    assert play(server, *(f"http://ch/{i}" for i in range(5))).status == 502
+    assert (len(most), max(most), opening) == (5, 2, set())
+
+
+def test_source_that_worked_is_tried_first(server):
+    sources = (f"acestream:{ACE_HANG}", f"acestream:{ACE_OK}")
+    play(server, *sources).read()
+    start = time.time()
+    play(server, *sources).read()
+    assert time.time() - start < 0.4
+
+
 def test_recent_failure_is_skipped_but_retried_if_alone(server, starts):
     bad = "streamlink:http://ch/fail-memory"
     for _ in range(2):
@@ -194,6 +238,57 @@ def test_expired_cached_page_is_resolved_again(server, cdn, monkeypatch):
 
 def test_no_valid_source(server):
     assert play(server, "foo:bar", "ftp://x").status == 400
+
+
+# --- collect ---
+
+def collect_url(server, cdn, *names, playlist="tv.m3u"):
+    return f"{server}/collect?" + urlencode([("url", f"{cdn}/lists/{playlist}")] + [("name", n) for n in names])
+
+
+@pytest.fixture
+def tv(server):
+    entries = [
+        ("M+ LaLiga 2 1080p **", "http://ch/other"),
+        ("M+ LaLiga *", "http://ch/unknown"),
+        ("M+ LaLiga 720p **", f"{server}/acestream/video?id={ACE_OK}"),
+        ("M+ LaLiga 1080p *", f"{server}/acestream/video?id={ACE_ERROR}"),
+        ("M+ LaLiga 1080p **", f"{server}/acestream/video?id={ACE_EMPTY}"),
+        ("Movistar LaLiga 4K", "http://ch/alias"),
+    ]
+    playlists["tv.m3u"] = "#EXTM3U\n" + "".join(f"#EXTINF:-1,{n}\n{u}\n" for n, u in entries)
+    yield
+    playlists.clear()
+
+
+def collected(url):
+    r = get(url.split("/collect")[0], "/collect", _query(url))
+    return [c["name"] for c in json.loads(r.read())]
+
+
+def test_collect_finds_the_exact_channel_best_first(server, cdn, tv):
+    assert collected(collect_url(server, cdn, "M+ LaLiga")) == [
+        "M+ LaLiga 1080p *", "M+ LaLiga 1080p **", "M+ LaLiga 720p **", "M+ LaLiga *"]
+    assert collected(collect_url(server, cdn, "m+ laliga 2")) == ["M+ LaLiga 2 1080p **"]
+    assert collected(collect_url(server, cdn, "M+ LaLiga", "Movistar LaLiga"))[0] == "Movistar LaLiga 4K"
+
+
+def test_play_collect(server, cdn, tv, starts):
+    r = play(server, collect_url(server, cdn, "M+ LaLiga"), quality="720p")
+    assert r.read() == b"ace quality=720"
+
+
+def test_play_uses_other_sources_if_collect_finds_nothing(server, cdn, tv):
+    for url in (collect_url(server, cdn, "No existe"), collect_url(server, cdn, "x", playlist="404.m3u")):
+        assert play(server, url, f"acestream:{ACE_OK}").read() == b"ace quality=none"
+        assert play(server, url).status == 502
+
+
+def test_collect_keeps_last_copy_if_the_list_fails(server, cdn, tv):
+    url = collect_url(server, cdn, "M+ LaLiga 2")
+    assert collected(url)
+    playlists.clear()
+    assert collected(url) == ["M+ LaLiga 2 1080p **"]
 
 
 # --- Cliente que se va mientras espera ---
@@ -252,6 +347,12 @@ def test_macros(server, m3u_dir, starts):
             assert r.status == 500
     # La URL llega entera, también a través de play
     assert [q for _, q in starts("http://ch/fail?a=1&b=2")] == ["best", "720p,best"]
+
+
+def test_collect_macro_inside_play(server, cdn, m3u_dir, tv):
+    (m3u_dir / "c.m3u").write_text("{{ play(collect('" + cdn + "/lists/tv.m3u', 'M+ LaLiga')) }}\n")
+    line = get(server, "/m3u/c.m3u").read().decode().strip()
+    assert get(server, "/play", _query(line)).read() == b"ace quality=none"
 
 
 def _query(url):

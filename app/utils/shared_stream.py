@@ -305,8 +305,12 @@ class SubscriptionResponse(StreamingResponse):
         )
         self._client = client
 
+    def release(self):
+        """Para una respuesta que no se va a enviar."""
+        self._client.close()
+
     async def __call__(self, scope, receive, send):
         try:
             await super().__call__(scope, receive, send)
         finally:
-            self._client.close()
+            self.release()

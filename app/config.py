@@ -37,8 +37,16 @@ STREAM_PRELOAD_BYTES = min(
     STREAM_CLIENT_BUFFER_BYTES // 2
 )
 
-# /play: segundos máximos por fuente (la lenta aplica a AceStream, Brightcove y GlobalMEST)
-# y segundos durante los que se salta una fuente que acaba de fallar
+# /play: segundos máximos por fuente (la lenta aplica a Brightcove y GlobalMEST, que abren un navegador)
 PLAY_SOURCE_TIMEOUT = get_env("PLAY_SOURCE_TIMEOUT", "10", float)
 PLAY_SLOW_SOURCE_TIMEOUT = get_env("PLAY_SLOW_SOURCE_TIMEOUT", "20", float)
+# Si una fuente no da vídeo en estos segundos se lanza la siguiente sin cancelarla, con un
+# máximo de fuentes abriéndose a la vez
+PLAY_STAGGER = get_env("PLAY_STAGGER", "4", float)
+PLAY_MAX_PARALLEL = max(1, get_env("PLAY_MAX_PARALLEL", "2", int))
+# Segundos durante los que se salta una fuente que ha fallado, y se prefiere la que ha funcionado
 PLAY_FAILURE_TTL = get_env("PLAY_FAILURE_TTL", "120", float)
+PLAY_SUCCESS_TTL = get_env("PLAY_SUCCESS_TTL", "600", float)
+
+# collect: segundos que se guarda una lista M3U externa
+COLLECT_CACHE_TTL = get_env("COLLECT_CACHE_TTL", "300", float)

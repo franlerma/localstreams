@@ -2,6 +2,7 @@ import asyncio
 import os
 import socket
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -19,7 +20,9 @@ def free_port() -> int:
 
 
 ACE_PORT = free_port()
+M3U_DIR = tempfile.TemporaryDirectory()
 os.environ.update({
+    "APP_M3U_DIR": M3U_DIR.name,
     "STREAMLINK_BINARY": str(ROOT / "tests" / "fake_streamlink.py"),
     "ACESTREAM_PROXY_HOST": "127.0.0.1",
     "ACESTREAM_PROXY_PORT": str(ACE_PORT),
@@ -27,12 +30,17 @@ os.environ.update({
     "STREAM_CLIENT_BUFFER_BYTES": "400000",
     "PLAY_SOURCE_TIMEOUT": "1",
     "PLAY_SLOW_SOURCE_TIMEOUT": "1",
+    "PLAY_STAGGER": "0.5",
+    "COLLECT_CACHE_TTL": "0",
 })
 
 ACE_OK, ACE_ERROR, ACE_EMPTY, ACE_HANG = "a" * 40, "b" * 40, "c" * 40, "d" * 40
 
 # Conexiones de ACE_HANG que siguen abiertas
 open_hangs = set()
+
+# Listas M3U que sirve el CDN falso: {nombre: texto}
+playlists = {}
 
 
 async def _fake_upstream():
@@ -58,16 +66,20 @@ async def _fake_upstream():
     app.router.add_get("/ace/getstream", getstream)
     app.router.add_get("/ace/status", lambda r: web.Response())
     app.router.add_get("/live.m3u8", lambda r: web.Response(text="#EXTM3U"))
+
+    async def playlist(request):
+        text = playlists.get(request.match_info["name"])
+        return web.Response(text=text) if text else web.Response(status=404)
+
+    app.router.add_get("/lists/{name}", playlist)
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner, "127.0.0.1", ACE_PORT).start()
 
 
 @pytest.fixture(scope="session")
-def m3u_dir(tmp_path_factory):
-    path = tmp_path_factory.mktemp("m3u")
-    os.environ["APP_M3U_DIR"] = str(path)
-    return path
+def m3u_dir():
+    return Path(M3U_DIR.name)
 
 
 @pytest.fixture(scope="session")
@@ -76,7 +88,7 @@ def cdn():
 
 
 @pytest.fixture(scope="session")
-def server(m3u_dir, tmp_path_factory):
+def server(tmp_path_factory):
     """La app en un uvicorn real: las desconexiones de clientes no se reproducen con TestClient."""
     import uvicorn
 
@@ -121,3 +133,4 @@ def starts(server):
 def clean_failures(server):
     from handlers import play
     play.failures.clear()
+    play.successes.clear()

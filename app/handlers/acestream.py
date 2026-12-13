@@ -31,11 +31,15 @@ class ProxyResponse(StreamingResponse):
         super().__init__(content, media_type='video/mp4', headers={"Cache-Control": "no-cache"})
         self._upstream = upstream
 
+    def release(self):
+        """Para una respuesta que no se va a enviar."""
+        self._upstream.close()
+
     async def __call__(self, scope, receive, send):
         try:
             await super().__call__(scope, receive, send)
         finally:
-            self._upstream.close()
+            self.release()
 
 
 async def open_acestream(stream_id: Optional[str], quality: Optional[str] = None) -> ProxyResponse:
