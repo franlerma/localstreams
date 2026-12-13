@@ -34,11 +34,44 @@ logger = logging.getLogger("LocalStreams.play")
 
 http_session: ClientSession = None
 
-# Fuentes que han fallado hace poco: {fuente: instante en que se vuelve a probar}
-failures: Dict["Source", float] = {}
+# Cada fallo seguido deja la fuente para el final durante más tiempo: 2 min, 10 min y 1 h
+FAILURE_STEPS = (1, 5, 30)
+MAX_HISTORY = 2000
 
-# Fuentes elegidas hace poco, que se prueban antes: {fuente: instante en que deja de preferirse}
-successes: Dict["Source", float] = {}
+
+@dataclass
+class History:
+    """Cómo le ha ido a una fuente. Los instantes son de time.monotonic()."""
+    failures: int = 0  # Seguidos
+    worked: bool = False
+    last_until: float = 0  # Hasta cuándo se deja para el final
+    first_until: float = 0  # Hasta cuándo se empieza por ella
+
+    def succeeded(self):
+        now = time.monotonic()
+        self.failures, self.worked, self.last_until = 0, True, 0
+        # Sin renovar: al caducar se vuelven a probar las mejores
+        if self.first_until <= now:
+            self.first_until = now + PLAY_SUCCESS_TTL
+
+    def failed(self):
+        self.failures += 1
+        step = FAILURE_STEPS[min(self.failures, len(FAILURE_STEPS)) - 1]
+        self.last_until = time.monotonic() + PLAY_FAILURE_TTL * step
+        # Un fallo suelto es normal en P2P; varios seguidos es que ya no funciona
+        if self.failures >= len(FAILURE_STEPS):
+            self.worked = False
+
+    def priority(self) -> int:
+        now = time.monotonic()
+        if self.first_until > now and self.failures < 2:
+            return 0
+        if self.last_until <= now:
+            return 1
+        return 2 if self.worked else 3
+
+
+history: Dict["Source", History] = {}
 
 # Parámetro principal de cada tipo en la forma corta "tipo:valor"
 SHORT_FORMS = {
@@ -172,21 +205,22 @@ async def _expand(src: List[str], quality: Optional[str]) -> List[Source]:
     return list(sources)
 
 
+def _history(source: Source) -> History:
+    if source not in history and len(history) >= MAX_HISTORY:
+        del history[next(iter(history))]
+    return history.setdefault(source, History())
+
+
 def _candidates(sources: List[Source]) -> List[Source]:
     """
-    Orden en que probar: primero las que han funcionado hace poco. Las que han fallado hace
-    poco se quitan, salvo que no quede ninguna otra.
+    Orden en que probar: la que ha funcionado hace poco, las normales y, al final, las que han
+    fallado hace poco. Dentro de cada grupo se respeta el orden recibido.
     """
-    now = time.monotonic()
-    for memory in (failures, successes):
-        for source in [s for s, expires in memory.items() if expires <= now]:
-            del memory[source]
-    candidates = [s for s in sources if s not in failures] or sources
-    return sorted(candidates, key=lambda s: s not in successes)
+    return sorted(sources, key=lambda s: history[s].priority() if s in history else 1)
 
 
 async def _try(source: Source) -> Optional[Response]:
-    """Abre una fuente. Si falla lo anota y devuelve None."""
+    """Abre una fuente. Si falla devuelve None."""
     timeout = PLAY_SLOW_SOURCE_TIMEOUT if source.kind in SLOW_KINDS else PLAY_SOURCE_TIMEOUT
     try:
         return await asyncio.wait_for(_open(source), timeout)
@@ -196,9 +230,7 @@ async def _try(source: Source) -> Optional[Response]:
         reason = e.detail
     except Exception as e:
         reason = repr(e)
-    failures[source] = time.monotonic() + PLAY_FAILURE_TTL
-    successes.pop(source, None)
-    logger.warning(f"Fuente descartada: {source} ({reason})")
+    logger.warning(f"Fuente fallida: {source} ({reason})")
     return None
 
 
@@ -221,8 +253,10 @@ def _abandon(task: asyncio.Task):
 async def _open_first(sources: List[Source]) -> Response:
     """
     Abre las fuentes en orden y devuelve la primera que dé vídeo. La siguiente se lanza cuando
-    una falla, o cuando pasan PLAY_STAGGER segundos sin respuesta.
+    una falla, o cuando pasan PLAY_STAGGER segundos sin respuesta. Si falla una que ya había
+    funcionado se reintenta una vez: en P2P suele ser un peer que se ha ido.
     """
+    retried: Set[Source] = set()
     waiting = _candidates(sources)
     opening: Dict[asyncio.Task, Source] = {}
     loop = asyncio.get_running_loop()
@@ -244,11 +278,15 @@ async def _open_first(sources: List[Source]) -> Response:
                 response = task.result()
                 del opening[task]
                 if response is not None:
-                    failures.pop(source, None)
-                    # Sin renovar: al caducar se vuelven a probar las mejores
-                    successes.setdefault(source, time.monotonic() + PLAY_SUCCESS_TTL)
+                    _history(source).succeeded()
                     logger.info(f"Fuente elegida: {source}")
                     return response
+                if _history(source).worked and source not in retried:
+                    logger.info(f"Reintentando una fuente que funcionaba: {source}")
+                    retried.add(source)
+                    waiting.insert(0, source)
+                else:
+                    _history(source).failed()
                 next_launch = loop.time()
     finally:
         for task in opening:

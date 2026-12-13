@@ -173,7 +173,7 @@ def test_slow_source_does_not_delay_the_next_one(server):
     r = play(server, f"acestream:{ACE_HANG}", f"acestream:{ACE_OK}")
     assert r.read() == b"ace quality=none"
     # Escalonado: sin esperar a que la primera agote su segundo, y cerrándola al ganar la otra
-    assert 0.5 <= time.time() - start < 0.9
+    assert 0.3 <= time.time() - start < 0.8
     wait_until(lambda: not open_hangs)
 
 
@@ -181,10 +181,10 @@ def test_losing_source_is_not_a_failure(server):
     from handlers import play as play_handler
 
     play(server, f"acestream:{ACE_HANG}", f"acestream:{ACE_OK}").read()
-    assert not play_handler.failures
+    assert not any(h.failures for h in play_handler.history.values())
 
 
-def test_no_more_than_two_sources_at_once(server, monkeypatch):
+def test_no_more_than_three_sources_at_once(server, monkeypatch):
     from handlers import play as play_handler
 
     opening, most = set(), []
@@ -199,7 +199,7 @@ def test_no_more_than_two_sources_at_once(server, monkeypatch):
 
     monkeypatch.setattr(play_handler, "_open", hang)
     assert play(server, *(f"http://ch/{i}" for i in range(5))).status == 502
-    assert (len(most), max(most), opening) == (5, 2, set())
+    assert (len(most), max(most), opening) == (5, 3, set())
 
 
 def test_source_that_worked_is_tried_first(server):
@@ -207,10 +207,10 @@ def test_source_that_worked_is_tried_first(server):
     play(server, *sources).read()
     start = time.time()
     play(server, *sources).read()
-    assert time.time() - start < 0.4
+    assert time.time() - start < 0.28
 
 
-def test_recent_failure_is_skipped_but_retried_if_alone(server, starts):
+def test_recent_failure_goes_last_but_is_retried_if_alone(server, starts):
     bad = "streamlink:http://ch/fail-memory"
     for _ in range(2):
         play(server, bad, f"acestream:{ACE_OK}").read()
@@ -238,6 +238,51 @@ def test_expired_cached_page_is_resolved_again(server, cdn, monkeypatch):
 
 def test_no_valid_source(server):
     assert play(server, "foo:bar", "ftp://x").status == 400
+
+
+def test_history_decides_the_order(server, monkeypatch):
+    from handlers import play as play_handler
+
+    now = [1000.0]
+    monkeypatch.setattr(play_handler.time, "monotonic", lambda: now[0])
+    best, dead, good = (play_handler.parse_source(f"http://ch/{n}") for n in ("best", "dead", "good"))
+
+    def order():
+        return play_handler._candidates([best, dead, good])
+
+    assert order() == [best, dead, good]
+    play_handler._history(good).succeeded()
+    assert order() == [good, best, dead]
+
+    # Un tropiezo no la deja detrás de las que nunca han funcionado
+    for source in (best, dead, good):
+        play_handler._history(source).failed()
+    assert order() == [good, best, dead]
+
+    # Al caducar la preferencia vuelve el orden original, salvo las que siguen fallando
+    play_handler._history(dead).failed()
+    now[0] += 601
+    assert order() == [best, dead, good]
+    play_handler._history(dead).failed()
+    now[0] += 3599
+    assert order() == [best, good, dead]
+
+
+def test_source_that_used_to_work_gets_a_second_try(server, monkeypatch):
+    from handlers import play as play_handler
+
+    real_open, calls = play_handler._open, []
+
+    async def flaky(source):
+        calls.append(source)
+        if len(calls) == 2:
+            raise play_handler.HTTPException(504, "peer perdido")
+        return await real_open(source)
+
+    monkeypatch.setattr(play_handler, "_open", flaky)
+    for _ in range(2):
+        assert play(server, f"acestream:{ACE_OK}").read() == b"ace quality=none"
+    assert len(calls) == 3
 
 
 # --- collect ---
@@ -357,7 +402,7 @@ def test_leaving_play_stops_trying_sources(server, starts):
     time.sleep(1.5)
     assert starts(second) == []
     # Irse no es un fallo de la fuente
-    assert not play_handler.failures
+    assert not play_handler.history
 
 
 # --- Plantillas ---

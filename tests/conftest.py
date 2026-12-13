@@ -30,7 +30,7 @@ os.environ.update({
     "STREAM_CLIENT_BUFFER_BYTES": "400000",
     "PLAY_SOURCE_TIMEOUT": "1",
     "PLAY_SLOW_SOURCE_TIMEOUT": "1",
-    "PLAY_STAGGER": "0.5",
+    "PLAY_STAGGER": "0.3",
     "COLLECT_CACHE_TTL": "0",
     "BLACKLIST_REFRESH_SECONDS": "0",
 })
@@ -134,5 +134,4 @@ def starts(server):
 def clean_state(server):
     from handlers import play
     (Path(M3U_DIR.name) / "play_blacklist.txt").unlink(missing_ok=True)
-    play.failures.clear()
-    play.successes.clear()
+    play.history.clear()
