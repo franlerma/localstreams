@@ -62,6 +62,10 @@ x-acexy-env: &acexy-env
 
 x-acexy-base: &acexy-base
   image: franlerma/acexy:latest
+  # acexy se inspecciona a sí mismo por hostname para saber su red. Watchtower
+  # conserva el hostname (ID antiguo) al recrear, así que se fija al nombre del
+  # contenedor (debe coincidir con container_name).
+  hostname: acexy
   restart: always
   environment:
     <<: *acexy-env
