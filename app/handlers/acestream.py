@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 
 from config import ACESTREAM_PROXY_HOST, ACESTREAM_PROXY_PORT
-from utils import parse_quality
+from utils import cancel_on_disconnect, parse_quality
 
 router = APIRouter()
 logger = logging.getLogger("LocalStreams.acestream")
@@ -87,4 +87,5 @@ async def open_acestream(stream_id: Optional[str], quality: Optional[str] = None
 
 @router.get("/acestream/video")
 async def ace_stream(request: Request):
-    return await open_acestream(request.query_params.get('id'), request.query_params.get('quality'))
+    params = request.query_params
+    return await cancel_on_disconnect(request, open_acestream(params.get('id'), params.get('quality')))

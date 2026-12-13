@@ -31,6 +31,9 @@ os.environ.update({
 
 ACE_OK, ACE_ERROR, ACE_EMPTY, ACE_HANG = "a" * 40, "b" * 40, "c" * 40, "d" * 40
 
+# Conexiones de ACE_HANG que siguen abiertas
+open_hangs = set()
+
 
 async def _fake_upstream():
     """Hace de acexy y de CDN."""
@@ -43,7 +46,10 @@ async def _fake_upstream():
         response = web.StreamResponse()
         await response.prepare(request)
         if stream_id == ACE_HANG:
-            await asyncio.sleep(30)
+            open_hangs.add(id(request))
+            while request.transport and not request.transport.is_closing():
+                await asyncio.sleep(0.05)
+            open_hangs.discard(id(request))
         if stream_id == ACE_OK:
             await response.write(b"ace quality=" + request.query.get("quality", "none").encode())
         return response

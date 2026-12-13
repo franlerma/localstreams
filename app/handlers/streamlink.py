@@ -5,7 +5,7 @@ from typing import Optional
 from fastapi import APIRouter, HTTPException, Request
 
 from config import STREAMLINK_BINARY, STREAMLINK_MUX_FORMAT
-from utils import parse_quality
+from utils import cancel_on_disconnect, parse_quality
 from utils.shared_stream import SubscriptionResponse, hub
 
 router = APIRouter()
@@ -42,4 +42,5 @@ async def open_streamlink(url: Optional[str], quality: Optional[str] = None) -> 
 @router.get("/streamlink/video")
 async def stream_video(request: Request):
     """Stream de streamlink, compartido entre los clientes que ven el mismo canal"""
-    return await open_streamlink(request.query_params.get('url'), request.query_params.get('quality'))
+    params = request.query_params
+    return await cancel_on_disconnect(request, open_streamlink(params.get('url'), params.get('quality')))

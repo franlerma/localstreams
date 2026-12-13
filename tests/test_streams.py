@@ -5,7 +5,7 @@ from urllib.parse import urlencode, urlsplit
 
 import pytest
 
-from conftest import ACE_EMPTY, ACE_ERROR, ACE_HANG, ACE_OK
+from conftest import ACE_EMPTY, ACE_ERROR, ACE_HANG, ACE_OK, open_hangs
 
 
 def get(server, path, params=()):
@@ -194,6 +194,40 @@ def test_expired_cached_page_is_resolved_again(server, cdn, monkeypatch):
 
 def test_no_valid_source(server):
     assert play(server, "foo:bar", "ftp://x").status == 400
+
+
+# --- Cliente que se va mientras espera ---
+
+def request_and_leave(server, path, params, when):
+    """Pide un stream y cierra la conexión en cuanto se cumple la condición."""
+    conn = http.client.HTTPConnection(urlsplit(server).netloc, timeout=15)
+    conn.request("GET", f"{path}?{urlencode(params)}")
+    wait_until(when)
+    conn.close()
+
+
+def test_leaving_while_acestream_starts(server):
+    request_and_leave(server, "/acestream/video", {"id": ACE_HANG}, lambda: open_hangs)
+    wait_until(lambda: not open_hangs)
+
+
+def test_leaving_while_streamlink_starts(server, starts):
+    url = "http://ch/hang-leave"
+    request_and_leave(server, "/streamlink/video", {"url": url}, lambda: starts(url))
+    wait_until(lambda: not alive(starts(url)[0][0]))
+
+
+def test_leaving_play_stops_trying_sources(server, starts):
+    from handlers import play as play_handler
+
+    first, second = "http://ch/hang-play", "http://ch/after-leaving"
+    sources = [("src", f"streamlink:{first}"), ("src", f"streamlink:{second}")]
+    request_and_leave(server, "/play", sources, lambda: starts(first))
+    wait_until(lambda: not alive(starts(first)[0][0]))
+    time.sleep(1.5)
+    assert starts(second) == []
+    # Irse no es un fallo de la fuente
+    assert not play_handler.failures
 
 
 # --- Plantillas ---

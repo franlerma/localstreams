@@ -4,6 +4,7 @@ from typing import Optional
 
 from fastapi import APIRouter, HTTPException, Request
 
+from utils import cancel_on_disconnect
 from utils.shared_stream import SubscriptionResponse, hub
 
 router = APIRouter()
@@ -46,4 +47,5 @@ async def mux_hls_streams(request: Request):
     - video: URL del stream M3U8 de video
     - audio: URL del stream M3U8 de audio
     """
-    return await open_hls_mux(request.query_params.get('video'), request.query_params.get('audio'))
+    params = request.query_params
+    return await cancel_on_disconnect(request, open_hls_mux(params.get('video'), params.get('audio')))

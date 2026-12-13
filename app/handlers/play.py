@@ -11,11 +11,11 @@ from typing import Dict, List, Optional
 from urllib.parse import parse_qsl, urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse, Response
 
 from config import PLAY_FAILURE_TTL, PLAY_SLOW_SOURCE_TIMEOUT, PLAY_SOURCE_TIMEOUT
-from utils import parse_quality
+from utils import cancel_on_disconnect, parse_quality
 
 from . import brightcove, globalmest
 from .acestream import open_acestream
@@ -145,6 +145,7 @@ def _candidates(sources: List[Source]) -> List[Source]:
 
 @router.get("/play")
 async def play(
+    request: Request,
     src: List[str] = Query(..., description="Fuentes por orden de preferencia"),
     quality: Optional[str] = Query(None, description="Calidad para las fuentes que no indiquen la suya"),
 ):
@@ -160,6 +161,10 @@ async def play(
     if not sources:
         raise HTTPException(400, "Ninguna fuente válida")
 
+    return await cancel_on_disconnect(request, _open_first(sources))
+
+
+async def _open_first(sources: List[Source]) -> Response:
     for source in _candidates(sources):
         timeout = PLAY_SLOW_SOURCE_TIMEOUT if source.kind in SLOW_KINDS else PLAY_SOURCE_TIMEOUT
         try:
