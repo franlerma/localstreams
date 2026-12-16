@@ -239,6 +239,16 @@ async def resolve_brightcove_url(url: str) -> str:
     return mux_url
 
 
+async def get_stream_url(url: str) -> str:
+    """URL final del stream, desde la cache si sigue vigente."""
+    cached_url = get_from_cache(url)
+    if cached_url:
+        return cached_url
+    redirect_url = await resolve_brightcove_url(url)
+    save_to_cache(url, redirect_url)
+    return redirect_url
+
+
 @router.get("/brightcove/extract")
 async def brightcove_extract(
     url: str = Query(..., description="URL de la página web que contiene el reproductor Brightcove")
@@ -252,16 +262,4 @@ async def brightcove_extract(
     if not url.startswith(('http://', 'https://')):
         raise HTTPException(400, "URL inválida")
     
-    # Verificar cache primero
-    cached_url = get_from_cache(url)
-    if cached_url:
-        return RedirectResponse(url=cached_url)
-    
-    # Resolver URL usando Playwright
-    redirect_url = await resolve_brightcove_url(url)
-    
-    # Guardar en cache
-    save_to_cache(url, redirect_url)
-    
-    return RedirectResponse(url=redirect_url)
-
+    return RedirectResponse(url=await get_stream_url(url))

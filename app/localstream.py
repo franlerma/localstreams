@@ -1,6 +1,7 @@
 import asyncio
 import os
 import signal
+import traceback
 from pathlib import Path
 from contextlib import asynccontextmanager
 from typing import Optional
@@ -8,7 +9,7 @@ from typing import Optional
 from fastapi import FastAPI, Request, HTTPException
 from fastapi.responses import JSONResponse, FileResponse, Response
 from fastapi.templating import Jinja2Templates
-from jinja2 import Environment, FileSystemLoader
+from jinja2 import Environment, FileSystemLoader, TemplateNotFound, TemplateSyntaxError
 import aiohttp
 from aiohttp import ClientSession, ClientTimeout
 from pathlib import Path
@@ -23,10 +24,12 @@ from config import (
 from utils import setup_logging
 
 # Importar routers
-from handlers import streamlink_router, acestream_router, hls_router, brightcove_router, globalmest_router
+from handlers import streamlink_router, acestream_router, hls_router, brightcove_router, globalmest_router, play_router
 from handlers.acestream import set_http_session as set_acestream_session
 from handlers.brightcove import set_http_session as set_brightcove_session
 from handlers.globalmest import set_http_session as set_globalmest_session
+from handlers.play import set_http_session as set_play_session
+from utils.shared_stream import hub
 
 # Configurar logging
 logger = setup_logging(LOG_LEVEL)
@@ -64,9 +67,10 @@ def setup_jinja_with_macros(m3u_dir):
                         except Exception as e:
                             logger.warning(f"Error leyendo macros de {macro_file.name}: {e}")
                 
-                # Inyectar el import automáticamente
+                # Inyectar el import automáticamente, sin salto de línea para que los errores
+                # indiquen la línea real del archivo
                 if imports:
-                    import_line = "{% from 'macros.j2' import " + ", ".join(imports) + " with context %}\n"
+                    import_line = "{% from 'macros.j2' import " + ", ".join(imports) + " with context %}"
                     source = import_line + source
                     logger.debug(f"Auto-importadas macros: {', '.join(imports)}")
             
@@ -132,6 +136,9 @@ async def shutdown():
     global http_session
     logger.info("Iniciando apagado controlado...")
 
+    # Terminar los procesos de streaming
+    await hub.close_all()
+
     # Cerrar sesión HTTP
     if http_session and not http_session.closed:
         await http_session.close()
@@ -159,6 +166,7 @@ async def lifespan(app: FastAPI):
     set_acestream_session(http_session)
     set_brightcove_session(http_session)
     set_globalmest_session(http_session)
+    set_play_session(http_session)
     
     logger.info("Aplicación iniciada - conectando a acestream externo")
     
@@ -188,6 +196,7 @@ app.include_router(acestream_router, tags=["acestream"])
 app.include_router(hls_router, tags=["hls"])
 app.include_router(brightcove_router, tags=["brightcove"])
 app.include_router(globalmest_router, tags=["globalmest"])
+app.include_router(play_router, tags=["play"])
 
 # Middleware de seguridad
 @app.middleware("http")
@@ -210,6 +219,18 @@ async def security_headers_middleware(request: Request, call_next):
         response.headers.update(security_headers)
 
     return response
+
+def describe_template_error(error: Exception, template: str) -> str:
+    """Mensaje con el archivo y la línea de la plantilla en que ha fallado."""
+    line = None
+    if isinstance(error, TemplateSyntaxError):
+        template, line = error.name or template, error.lineno
+    else:
+        for frame in traceback.extract_tb(error.__traceback__):
+            if Path(frame.filename).name == template:
+                line = frame.lineno
+    where = f"{template}, línea {line}" if line else template
+    return f"Error en la plantilla {where}: {error}"
 
 # Endpoints básicos
 @app.get("/m3u/{m3u_file}.m3u")
@@ -247,8 +268,12 @@ async def generate_m3u(request: Request, m3u_file: str):
         return Response(content=filtered_content, media_type='text/plain')
 
     except Exception as e:
-        logger.error(f"Error generando M3U: {str(e)}")
-        raise HTTPException(404, "Archivo M3U no encontrado")
+        if isinstance(e, TemplateNotFound) and e.name == f"{m3u_file}.m3u":
+            logger.error(f"Archivo M3U no encontrado: {e.name}")
+            raise HTTPException(404, "Archivo M3U no encontrado")
+        detail = describe_template_error(e, f"{m3u_file}.m3u")
+        logger.error(detail)
+        raise HTTPException(500, detail)
 
 @app.get("/check_health")
 async def health():

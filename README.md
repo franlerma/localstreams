@@ -136,6 +136,29 @@ ACESTREAM_PROXY_PORT=8080
 # StreamLink
 STREAMLINK_BINARY=streamlink
 STREAMLINK_CHUNKSIZE=131072
+STREAMLINK_MUX_FORMAT=mpegts       # "matroska" supports VP9/AV1, but those channels are not shared
+
+# Shared streams
+STREAM_GRACE_SECONDS=10            # Keep a process alive after its last client leaves
+STREAM_CLIENT_BUFFER_BYTES=16777216  # A client further behind than this is disconnected
+STREAM_PRELOAD_BYTES=2097152       # Recent data sent to a client joining a running stream
+
+# /play
+PLAY_SOURCE_TIMEOUT=8              # Seconds per source, if another one is waiting for its place
+PLAY_SOURCE_MAX_TIMEOUT=15         # Seconds per source, if none is waiting
+PLAY_SLOW_SOURCE_TIMEOUT=20        # Seconds for Brightcove and GlobalMEST
+PLAY_STAGGER=2                     # Seconds without video before opening the next source too
+PLAY_MAX_PARALLEL=3                # Sources being opened at once
+PLAY_FAILURE_TTL=120               # Seconds a failed source goes last
+PLAY_SUCCESS_TTL=600               # Seconds a source that worked is tried first
+PLAY_PROBE_SECONDS=10              # Seconds a better source is tested in the background (0 = never)
+
+# collect
+COLLECT_CACHE_TTL=300              # Seconds an external playlist is kept
+
+# Blacklist
+BLACKLIST_FILE=/data/m3u/play_blacklist.txt
+BLACKLIST_REFRESH_SECONDS=30       # How often to check whether the file has changed
 
 # Directories
 APP_M3U_DIR=/data/m3u
@@ -262,7 +285,43 @@ Serve channel icons.
 http://localhost:15123/picon/channel_logo.png
 ```
 
-### 7. Health Check (`/check_health`)
+### 7. First Working Source (`/play`)
+
+Receives several sources for the same channel and serves the first one that works, in order. The choice is made when the channel is opened: if the stream drops later, it does not switch to another source.
+
+**Parameters:**
+- `src`: source, repeated once per option (required). Accepts `type:value` (`streamlink`, `acestream`, `brightcove`, `globalmest`), the URL of another LocalStreams endpoint, or any other stream URL (served as a redirect)
+- `quality`: quality for the sources that do not set their own (optional)
+
+If a source gives no video within `PLAY_STAGGER` seconds, the next one is opened alongside it, and the first to give video wins. At most `PLAY_MAX_PARALLEL` sources are being opened at once. When more are waiting, one that gives no video within `PLAY_SOURCE_TIMEOUT` seconds makes way, unless it has worked before; otherwise it has `PLAY_SOURCE_MAX_TIMEOUT` seconds. So a lower source can win if a better one is slow to start.
+
+The source that worked is tried first for `PLAY_SUCCESS_TTL` seconds, and gets a second try if it fails. Sources that fail go last for `PLAY_FAILURE_TTL` seconds, then 5 and 30 times longer if they keep failing.
+
+When a lower resolution source found by `collect` wins, up to two better AceStream sources keep being tested in the background, without touching what is being watched. One that gives at least `PLAY_PROBE_SECONDS` seconds of video in that time is used the next time the channel is opened. Opening another channel stops the test.
+
+Use the [`play` macro](#available-macros) instead of writing these URLs by hand.
+
+**Blacklist:** `play` never uses the AceStream IDs listed in `play_blacklist.txt`, in the M3U directory. One ID per line; anything after `#` is a comment:
+
+```
+cd101f9de15832fe55317a092fc3d1644e4ff291   # never starts
+```
+
+It applies to IDs written in `play` and to those found by `collect`, not to `/acestream/video`. The list is kept in memory, and changes to the file apply within `BLACKLIST_REFRESH_SECONDS`, without a restart.
+
+### 8. Find a Channel in an External Playlist (`/collect`)
+
+Finds a channel by name in an M3U playlist. Meant to be used inside `play` through the [`collect` macro](#available-macros); opened directly, it returns the matches as JSON, which helps to check what a name finds and which IDs are blacklisted.
+
+**Parameters:**
+- `url`: URL of the M3U playlist (required)
+- `name`: channel name, repeated for alternative names (required)
+
+Names must match exactly once quality marks (`1080p`, `FHD`, `4K`...), symbols, case, accents and spaces are ignored. `M+ LaLiga` finds `M+ LALIGA 1080p **` but not `M+ LaLiga 2` or `DAZN LaLiga`. Results are sorted by the resolution in their name, best first.
+
+The playlist is read when the channel is opened and kept for `COLLECT_CACHE_TTL` seconds. If it stops responding, the last copy is used.
+
+### 9. Health Check (`/check_health`)
 
 Verify the status of the AceStream service.
 
@@ -292,6 +351,29 @@ LocalStreams includes pre-defined Jinja2 macros in `app/templates/macros.j2` tha
 - `acestream(id)` - Generate AceStream endpoint URL
 - `brightcove(url)` - Generate Brightcove extractor endpoint URL
 - `globalmest(url)` - Generate GlobalMEST extractor endpoint URL
+- `play(source, source, ...)` - Serve the first source that works, in order
+- `collect(playlist_url, name, ...)` - Sources of a channel in an external M3U playlist, for use inside `play`
+
+`play` accepts `type:value` strings, the result of other macros, or both. `quality` is optional:
+
+```jinja2
+{{ play(
+    'streamlink:https://www.rtve.es/play/videos/directo/canales-lineales/la-1/',
+    acestream('b897de3e62d7c6bee9ef1107d972f3d1075e03ff'),
+    quality='720p'
+) }}
+```
+
+`collect` can be combined with other sources, and accepts alternative names for the same channel:
+
+```jinja2
+{{ play(
+    collect('http://192.168.1.10:16123/list.m3u', 'M+ LaLiga', 'Movistar LaLiga'),
+    'acestream:b897de3e62d7c6bee9ef1107d972f3d1075e03ff'
+) }}
+```
+
+Macros encode the URLs they receive, so pass them unencoded.
 
 **Template variables available in macros:**
 - `{{scheme}}` - Protocol (http/https)
@@ -383,6 +465,17 @@ The project supports custom StreamLink plugins located in `/resources/plugins/`.
    ```bash
    make shell
    ```
+
+### Tests
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
+
+### Shared Streams
+
+Clients watching the same StreamLink or HLS mux channel at the same quality share a single process (`app/utils/shared_stream.py`). Only MPEG-TS output can be shared; with any other format each client gets its own process.
 
 ### Adding New Handlers
 
