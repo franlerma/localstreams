@@ -8,7 +8,8 @@ from urllib.parse import urlencode, urlsplit
 import pytest
 
 from conftest import (
-    ACE_EMPTY, ACE_ERROR, ACE_HANG, ACE_HD, ACE_HD_STALLED, ACE_OK, open_hangs, playlists
+    ACE_EMPTY, ACE_ERROR, ACE_HANG, ACE_HD, ACE_HD_STALLED, ACE_LIVE, ACE_OK, open_hangs,
+    playlists
 )
 
 
@@ -430,6 +431,75 @@ def test_opening_another_channel_stops_the_probe(server, cdn):
     play(server, f"acestream:{ACE_OK}").read()
     wait_until(lambda: not open_hangs, timeout=1)
     assert not state(ACE_HANG)
+
+
+# --- Último ID que funcionó ---
+
+def watch(server, src, seconds=1.0):
+    r = play(server, src)
+    assert r.status == 200
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        assert r.read(4)
+    close(r)
+
+
+def saved(m3u_dir):
+    path = m3u_dir / "last_working.json"
+    return {k: v["id"] for k, v in json.loads(path.read_text()).items()} if path.exists() else {}
+
+
+def lista(server, cdn, name, *entries, playlist="live.m3u"):
+    playlists[playlist] = "#EXTM3U\n" + "".join(
+        f"#EXTINF:-1,{n}\n{server}/acestream/video?id={ace}\n" for n, ace in entries)
+    return collect_url(server, cdn, name, playlist=playlist)
+
+
+def test_watched_id_is_used_when_the_channel_disappears(server, cdn, m3u_dir):
+    url = lista(server, cdn, "M+ LaLiga", ("M+ LaLiga 1080p **", ACE_LIVE))
+    watch(server, url)
+    assert saved(m3u_dir) == {"m+laliga": ACE_LIVE}
+    lista(server, cdn, "M+ LaLiga", ("Otro canal", ACE_OK))
+    watch(server, url, 0.1)
+    # Vale con otra lista: se guarda por el nombre del canal
+    watch(server, collect_url(server, cdn, "m+ laliga 720p", playlist="no-existe.m3u"), 0.1)
+    assert play(server, collect_url(server, cdn, "M+ LaLiga 2", playlist="live.m3u")).status == 502
+
+
+def test_id_is_not_saved_unless_watched_for_a_while(server, cdn, m3u_dir):
+    watch(server, lista(server, cdn, "Canal", ("Canal", ACE_LIVE)), 0.2)
+    assert play(server, lista(server, cdn, "Corto", ("Corto", ACE_OK))).read()
+    assert saved(m3u_dir) == {}
+
+
+def test_watching_the_saved_id_renews_it(server, cdn, m3u_dir):
+    from handlers import play as play_handler
+
+    url = lista(server, cdn, "Canal", ("Canal", ACE_LIVE))
+    watch(server, url)
+    entry = play_handler.last_working._entries["canal"]
+    entry["time"] -= 2 * 86_400
+    old = entry["time"]
+    lista(server, cdn, "Canal", ("Otro", ACE_OK))
+    watch(server, url)
+    assert play_handler.last_working._entries["canal"]["time"] > old
+
+
+def test_saved_id_is_not_used_while_the_channel_is_listed(server, cdn, m3u_dir):
+    url = lista(server, cdn, "Canal", ("Canal", ACE_LIVE))
+    watch(server, url)
+    assert saved(m3u_dir) == {"canal": ACE_LIVE}
+    lista(server, cdn, "Canal", ("Canal", ACE_ERROR))
+    assert play(server, url).status == 502
+
+
+def test_saved_id_respects_the_blacklist(server, cdn, m3u_dir):
+    url = lista(server, cdn, "Canal", ("Canal", ACE_LIVE))
+    watch(server, url)
+    assert saved(m3u_dir) == {"canal": ACE_LIVE}
+    lista(server, cdn, "Canal", ("Otro", ACE_OK))
+    (m3u_dir / "play_blacklist.txt").write_text(ACE_LIVE)
+    assert play(server, url).status == 502
 
 
 # --- Lista negra ---

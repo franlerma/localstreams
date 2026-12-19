@@ -78,6 +78,8 @@ volumes-create: ## Crear directorios de volúmenes
 	@echo "Creando directorios de volúmenes si no existen..."
 	sudo mkdir -p /opt/docker/volumes/localstreams/m3u
 	sudo mkdir -p /opt/docker/volumes/localstreams/picon
+	sudo mkdir -p /opt/docker/volumes/localstreams/state
+	sudo chown 1001:1001 /opt/docker/volumes/localstreams/state
 	sudo mkdir -p /opt/docker/volumes/localstreams/mullvad
 	sudo mkdir -p /opt/docker/volumes/localstreams/tmp/acestream
 	sudo chmod 777 /opt/docker/volumes/localstreams/tmp/*

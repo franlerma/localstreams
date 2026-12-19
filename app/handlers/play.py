@@ -5,12 +5,14 @@
 La elección se hace al abrir: si el stream se corta después, no se cambia de fuente. Para no
 esperar a las fuentes muertas, si una tarda se va abriendo la siguiente a la vez. Si por eso
 gana una de menos resolución, las mejores se prueban de fondo para usarlas la próxima vez.
+
+Se recuerda el último ID que funcionó para cada canal: si desaparece de las listas, se usa ese.
 """
 import asyncio
 import logging
 import time
-from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Set
+from dataclasses import dataclass, field, replace
+from typing import AsyncIterator, Dict, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 from aiohttp import ClientError, ClientSession, ClientTimeout
@@ -18,13 +20,14 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import RedirectResponse, Response
 
 from config import (
-    PLAY_FAILURE_TTL, PLAY_MAX_PARALLEL, PLAY_PROBE_SECONDS, PLAY_SLOW_SOURCE_TIMEOUT,
+    LAST_WORKING_AFTER_SECONDS, PLAY_FAILURE_TTL, PLAY_MAX_PARALLEL, PLAY_PROBE_SECONDS, PLAY_SLOW_SOURCE_TIMEOUT,
     PLAY_SOURCE_MAX_TIMEOUT, PLAY_SOURCE_TIMEOUT, PLAY_STAGGER, PLAY_SUCCESS_TTL
 )
 from utils import cancel_on_disconnect, parse_quality
 from utils.blacklist import blacklist
+from utils.last_working import last_working
 from utils.mpegts import VideoClock
-from utils.playlist import find_channel
+from utils.playlist import find_channel, parse_name
 
 from . import brightcove, globalmest
 from .acestream import open_acestream
@@ -75,6 +78,9 @@ class History:
 
 history: Dict["Source", History] = {}
 
+# Un hueco mayor entre datos reinicia la cuenta: un stream parado no cuenta como visto
+MAX_DATA_GAP = 10.0
+
 # Parámetro principal de cada tipo en la forma corta "tipo:valor"
 SHORT_FORMS = {
     "streamlink": "url",
@@ -107,6 +113,7 @@ class Source:
     kind: str
     params: tuple
     resolution: int = field(default=0, compare=False)  # 0 si no se sabe
+    channel: Tuple[str, ...] = field(default=(), compare=False)  # Nombres con que se buscó
 
     def __str__(self):
         return f"{self.kind}:{dict(self.params)}"
@@ -187,12 +194,19 @@ async def _expand(src: List[str], quality: Optional[str]) -> List[Source]:
     """Convierte los parámetros en fuentes, sin repetir. Las de collect se buscan en su lista."""
     sources: Dict[Source, None] = {}
     recognized = False
+    searched: Dict[str, None] = {}  # Canales pedidos a collect
+    listed = False  # Si alguna lista tiene alguno de ellos
     for raw in src:
         raws = [(raw, 0)]
+        channel = ()
         if raw.startswith(("http://", "https://")) and urlsplit(raw).path == COLLECT_PATH:
             recognized = True
             params = parse_qs(urlsplit(raw).query)
-            channels = await _collect(params.get("url", [""])[0], params.get("name", []))
+            names = params.get("name", [])
+            channels = await _collect(params.get("url", [""])[0], names)
+            channel = tuple(key for key in (parse_name(n)[0] for n in names) if key)
+            searched.update(dict.fromkeys(channel))
+            listed = listed or bool(channels)
             raws = [(c.url, c.resolution) for c in channels]
         for item, resolution in raws:
             source = parse_source(item, quality, resolution)
@@ -203,10 +217,43 @@ async def _expand(src: List[str], quality: Optional[str]) -> List[Source]:
             if blacklist.blocks(value for _, value in source.params):
                 logger.info(f"Fuente en la lista negra, se ignora: {source}")
             else:
-                sources[source] = None
+                sources[replace(source, channel=channel)] = None
+    if searched and not listed:
+        source = _remembered(tuple(searched), quality)
+        if source:
+            sources.setdefault(source)
     if not recognized:
         raise HTTPException(400, "Ninguna fuente válida")
     return list(sources)
+
+
+def _remembered(channel: Tuple[str, ...], quality: Optional[str]) -> Optional[Source]:
+    """La última fuente que funcionó para un canal que ya no está en las listas."""
+    found = last_working.find(channel)
+    if not found or blacklist.blocks([found[0]]):
+        return None
+    stream_id, when = found
+    logger.warning(
+        f"{', '.join(channel)} no está en las listas; se prueba el último ID que funcionó "
+        f"({stream_id[:8]}…, del {time.strftime('%d/%m', time.localtime(when))})"
+    )
+    # Con los nombres, para que verlo renueve su fecha
+    return replace(parse_source(f"acestream:{stream_id}", quality), channel=channel)
+
+
+async def _remember_if_watched(source: Source, body: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+    """Recuerda la fuente cuando lleva un rato llegando al cliente sin cortes."""
+    since = last = None
+    saved = False
+    async for chunk in body:
+        now = time.monotonic()
+        if last is None or now - last > MAX_DATA_GAP:
+            since = now
+        last = now
+        if not saved and now - since >= LAST_WORKING_AFTER_SECONDS:
+            saved = True
+            last_working.remember(source.channel, dict(source.params)["id"].lower())
+        yield chunk
 
 
 def _history(source: Source) -> History:
@@ -394,6 +441,8 @@ async def _open_first(sources: List[Source]) -> Response:
                     _history(source).succeeded()
                     logger.info(f"Fuente elegida: {source}")
                     _probe_better(source, opening, waiting)
+                    if source.kind == "acestream" and source.channel:
+                        response.body_iterator = _remember_if_watched(source, response.body_iterator)
                     return response
                 if _has_worked(source) and source not in retried:
                     logger.info(f"Reintentando una fuente que funcionaba: {source}")

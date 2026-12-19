@@ -51,7 +51,7 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*
 
 # Crear directorios
-RUN mkdir -p /app /data /ms-playwright && \
+RUN mkdir -p /app /data/state /ms-playwright && \
     chown -R localstreams:localstreams /app /data /ms-playwright
 
 USER localstreams
