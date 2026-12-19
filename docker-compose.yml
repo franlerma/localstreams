@@ -11,6 +11,7 @@ x-localstreams-base: &localstreams-base
     - /opt/docker/volumes/localstreams/m3u:/data/m3u
     - /opt/docker/volumes/localstreams/picon:/data/picon
     - /opt/docker/volumes/localstreams/tmp:/tmp/acestream-cache
+    - /opt/docker/volumes/localstreams/state:/data/state
   environment:
     <<: *localstreams-env
   labels:

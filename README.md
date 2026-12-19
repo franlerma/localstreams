@@ -74,7 +74,8 @@ localstreams/
    ```bash
    make volumes-create
    # Or manually:
-   sudo mkdir -p /opt/docker/volumes/localstreams/{m3u,picon,tmp}
+   sudo mkdir -p /opt/docker/volumes/localstreams/{m3u,picon,tmp,state}
+   sudo chown 1001:1001 /opt/docker/volumes/localstreams/state
    ```
 
 3. **Create your M3U playlists:**
@@ -159,6 +160,11 @@ COLLECT_CACHE_TTL=300              # Seconds an external playlist is kept
 # Blacklist
 BLACKLIST_FILE=/data/m3u/play_blacklist.txt
 BLACKLIST_REFRESH_SECONDS=30       # How often to check whether the file has changed
+
+# Last working ID
+LAST_WORKING_FILE=/data/state/last_working.json
+LAST_WORKING_AFTER_SECONDS=60      # Seconds playing before an ID is saved
+LAST_WORKING_TTL_DAYS=7            # Days it is kept (0 = never use it)
 
 # Directories
 APP_M3U_DIR=/data/m3u
@@ -298,6 +304,8 @@ If a source gives no video within `PLAY_STAGGER` seconds, the next one is opened
 The source that worked is tried first for `PLAY_SUCCESS_TTL` seconds, and gets a second try if it fails. Sources that fail go last for `PLAY_FAILURE_TTL` seconds, then 5 and 30 times longer if they keep failing.
 
 When a lower resolution source found by `collect` wins, up to two better AceStream sources keep being tested in the background, without touching what is being watched. One that gives at least `PLAY_PROBE_SECONDS` seconds of video in that time is used the next time the channel is opened. Opening another channel stops the test.
+
+**Last working ID:** for each channel searched with `collect`, `play` saves the AceStream ID that has been playing without gaps for `LAST_WORKING_AFTER_SECONDS`. If no playlist has that channel any more, or the lists can't be fetched, that ID is tried. It is kept by channel name, not by playlist, expires after `LAST_WORKING_TTL_DAYS` and respects the blacklist. The file is written to `/data/state`, which must be writable by user 1001.
 
 Use the [`play` macro](#available-macros) instead of writing these URLs by hand.
 

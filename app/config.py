@@ -61,3 +61,10 @@ COLLECT_CACHE_TTL = get_env("COLLECT_CACHE_TTL", "300", float)
 # IDs de AceStream que /play no usa nunca, y cada cuántos segundos se mira si el archivo ha cambiado
 BLACKLIST_FILE = get_env("BLACKLIST_FILE", os.path.join(M3U_DIR, "play_blacklist.txt"), str)
 BLACKLIST_REFRESH_SECONDS = get_env("BLACKLIST_REFRESH_SECONDS", "30", float)
+
+# Último ID que funcionó para cada canal, que /play usa si el canal desaparece de las listas.
+# Se guarda cuando lleva viéndose sin cortes LAST_WORKING_AFTER_SECONDS y caduca a los
+# LAST_WORKING_TTL_DAYS días (0 = no usarlo)
+LAST_WORKING_FILE = get_env("LAST_WORKING_FILE", "/data/state/last_working.json", str)
+LAST_WORKING_AFTER_SECONDS = get_env("LAST_WORKING_AFTER_SECONDS", "60", float)
+LAST_WORKING_TTL_DAYS = get_env("LAST_WORKING_TTL_DAYS", "7", float)

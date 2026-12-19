@@ -35,11 +35,15 @@ os.environ.update({
     "PLAY_PROBE_SECONDS": "0.5",
     "COLLECT_CACHE_TTL": "0",
     "BLACKLIST_REFRESH_SECONDS": "0",
+    "LAST_WORKING_FILE": str(Path(M3U_DIR.name) / "last_working.json"),
+    "LAST_WORKING_AFTER_SECONDS": "0.5",
 })
 
 ACE_OK, ACE_ERROR, ACE_EMPTY, ACE_HANG = "a" * 40, "b" * 40, "c" * 40, "d" * 40
 # Tardan 0,4 s en arrancar; la segunda da muy poco vídeo y se queda parada
 ACE_HD, ACE_HD_STALLED = "e" * 40, "f" * 40
+
+ACE_LIVE = "1" * 40  # Da datos sin parar
 
 # Conexiones de ACE_HANG, ACE_HD y ACE_HD_STALLED que siguen abiertas
 open_hangs = set()
@@ -80,6 +84,13 @@ async def _fake_upstream():
                 pass  # El cliente se ha ido antes de escribir
             finally:
                 open_hangs.discard(id(request))
+        if stream_id == ACE_LIVE:
+            try:
+                while request.transport and not request.transport.is_closing():
+                    await response.write(b"live")
+                    await asyncio.sleep(0.05)
+            except ConnectionError:
+                pass
         if stream_id == ACE_OK:
             await response.write(b"ace quality=" + request.query.get("quality", "none").encode())
         return response
@@ -157,3 +168,5 @@ def clean_state(server):
     (Path(M3U_DIR.name) / "play_blacklist.txt").unlink(missing_ok=True)
     play.history.clear()
     play._probing = None
+    play.last_working._entries.clear()
+    (Path(M3U_DIR.name) / "last_working.json").unlink(missing_ok=True)
